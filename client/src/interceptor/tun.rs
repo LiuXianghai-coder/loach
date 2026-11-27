@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use loach_common::{crypto::Authenticator, protocol::TargetAddr};
 use netstack_smoltcp::{StackBuilder, TcpListener};
 use tokio::task::JoinSet;
-use tracing::{info, warn};
+use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
@@ -49,6 +49,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         .build()
         .context("failed to build userspace TCP/IP stack")?;
     let tcp_listener = tcp_listener.context("userspace stack did not create a TCP listener")?;
+    debug!(mtu = config.tun.mtu, "用户态 TCP/IP 栈已启动");
     if let Some(runner) = runner {
         tokio::spawn(async move {
             if let Err(error) = runner.await {
@@ -61,9 +62,18 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     // TUN -> netstack
     tokio::spawn(async move {
+        let mut packets = 0u64;
         while let Some(packet) = tun_stream.next().await {
             match packet {
                 Ok(packet) => {
+                    packets += 1;
+                    trace!(len = packet.len(), packets, "TUN -> netstack IP 包");
+                    if packets == 1 {
+                        debug!(len = packet.len(), "收到第一个 TUN IP 包");
+                    }
+                    if packets % 1024 == 0 {
+                        debug!(packets, "TUN -> netstack 包计数");
+                    }
                     if let Err(error) = stack_sink.send(packet).await {
                         warn!(%error, "failed to feed TUN packet to netstack");
                         break;
@@ -75,13 +85,23 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                 }
             }
         }
+        debug!(packets, "TUN -> netstack 任务结束");
     });
 
     // netstack -> TUN
     tokio::spawn(async move {
+        let mut packets = 0u64;
         while let Some(packet) = stack_stream.next().await {
             match packet {
                 Ok(packet) => {
+                    packets += 1;
+                    trace!(len = packet.len(), packets, "netstack -> TUN IP 包");
+                    if packets == 1 {
+                        debug!(len = packet.len(), "向 TUN 写入第一个 IP 包");
+                    }
+                    if packets % 1024 == 0 {
+                        debug!(packets, "netstack -> TUN 包计数");
+                    }
                     if let Err(error) = tun_sink.send(packet).await {
                         warn!(%error, "failed to write packet to TUN");
                         break;
@@ -93,6 +113,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                 }
             }
         }
+        debug!(packets, "netstack -> TUN 任务结束");
     });
 
     let authenticator = Arc::new(
@@ -143,6 +164,7 @@ async fn accept_connections(
     let mut connections = JoinSet::new();
     while let Some((stream, local_addr, remote_addr)) = tcp_listener.next().await {
         let target = TargetAddr::from(remote_addr);
+        debug!(%local_addr, target = %target, "准备建立隧道连接");
         info!(%local_addr, target = %target, "拦截到 TCP 连接");
 
         let server_addr = server_addr.clone();
@@ -150,12 +172,13 @@ async fn accept_connections(
         connections.spawn(async move {
             match Tunnel::connect(&server_addr, target.clone(), &authenticator).await {
                 Ok(tunnel) => {
+                    debug!(%local_addr, target = %target, "隧道已建立，开始双向转发");
                     if let Err(error) = tunnel.relay(stream).await {
-                        warn!(target = %target, %error, "隧道转发失败");
+                        warn!(%local_addr, target = %target, %error, "隧道转发失败");
                     }
                 }
                 Err(error) => {
-                    warn!(target = %target, %error, "建立隧道连接失败");
+                    warn!(%local_addr, target = %target, %error, "建立隧道连接失败");
                 }
             }
         });

@@ -13,7 +13,7 @@ use tokio::{
     net::TcpStream,
 };
 use tokio_util::codec::Framed;
-use tracing::debug;
+use tracing::{debug, trace};
 
 const RELAY_BUFFER_SIZE: usize = 16 * 1024;
 
@@ -38,22 +38,26 @@ impl Tunnel<TcpStream> {
             .context("failed to encode target address")?;
         let token = authenticator.sign(&signed);
 
+        debug!(%server_addr, target = %target, "正在连接服务端");
         let stream = TcpStream::connect(server_addr)
             .await
             .with_context(|| format!("failed to connect to server `{server_addr}`"))?;
         stream
             .set_nodelay(true)
             .context("failed to set TCP_NODELAY")?;
+        debug!(%server_addr, target = %target, "服务端 TCP 连接已建立");
 
         let mut framed = Framed::new(stream, TunnelCodec::new());
         let handshake = Message::Handshake(Handshake::new(
             target.clone(),
             Bytes::copy_from_slice(&token),
         ));
+        debug!(target = %target, token_len = token.len(), "发送握手帧");
         framed
             .send(handshake)
             .await
             .context("failed to send handshake")?;
+        debug!(target = %target, "握手帧已发送");
 
         Ok(Self { framed, target })
     }
@@ -86,8 +90,10 @@ where
         let target = self.target;
         let (mut tunnel_sink, mut tunnel_stream) = self.framed.split();
         let (mut local_read, mut local_write) = tokio::io::split(local);
+        debug!(%target, "开始本地流 <-> 隧道双向转发");
 
         let local_to_tunnel = async {
+            let mut total = 0u64;
             let mut buffer = vec![0u8; RELAY_BUFFER_SIZE];
             loop {
                 let read = local_read
@@ -97,29 +103,39 @@ where
                 if read == 0 {
                     break;
                 }
+                total += read as u64;
+                trace!(%target, len = read, total, "本地流 -> 隧道数据帧");
                 tunnel_sink
                     .send(Message::Data(Bytes::copy_from_slice(&buffer[..read])))
                     .await
                     .context("failed to send data through tunnel")?;
             }
+            debug!(%target, bytes = total, "本地流读取结束，发送 Close 帧");
             tunnel_sink
                 .send(Message::Close)
                 .await
                 .context("failed to send close frame")?;
-            Ok::<(), anyhow::Error>(())
+            Ok::<u64, anyhow::Error>(total)
         };
 
         let tunnel_to_local = async {
+            let mut total = 0u64;
             loop {
                 let Some(frame) = tunnel_stream.next().await else {
+                    debug!(%target, bytes = total, "隧道连接已关闭");
                     break;
                 };
                 match frame.context("failed to decode tunnel frame")? {
-                    Message::Data(payload) => local_write
-                        .write_all(&payload)
-                        .await
-                        .context("failed to write to local stream")?,
+                    Message::Data(payload) => {
+                        total += payload.len() as u64;
+                        trace!(%target, len = payload.len(), total, "隧道 -> 本地流数据帧");
+                        local_write
+                            .write_all(&payload)
+                            .await
+                            .context("failed to write to local stream")?;
+                    }
                     Message::Close => {
+                        debug!(%target, bytes = total, "收到服务端 Close 帧，关闭本地写方向");
                         local_write
                             .shutdown()
                             .await
@@ -131,11 +147,17 @@ where
                     }
                 }
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<u64, anyhow::Error>(total)
         };
 
-        tokio::try_join!(local_to_tunnel, tunnel_to_local)?;
-        debug!(%target, "隧道转发结束");
+        let (local_to_tunnel_bytes, tunnel_to_local_bytes) =
+            tokio::try_join!(local_to_tunnel, tunnel_to_local)?;
+        debug!(
+            %target,
+            local_to_tunnel = local_to_tunnel_bytes,
+            tunnel_to_local = tunnel_to_local_bytes,
+            "本地流 <-> 隧道双向转发结束"
+        );
         Ok(())
     }
 }

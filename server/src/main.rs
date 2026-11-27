@@ -57,6 +57,7 @@ async fn run(config: ServerConfig) -> Result<()> {
             accepted = listener.accept() => {
                 match accepted {
                     Ok((socket, peer)) => {
+                        debug!(%peer, "接受新的隧道连接");
                         let authenticator = Arc::clone(&authenticator);
                         sessions.spawn(async move {
                             if let Err(error) = handle_connection(
@@ -105,6 +106,7 @@ async fn handle_connection(
         .context("failed to set TCP_NODELAY")?;
 
     let mut framed = Framed::new(socket, TunnelCodec::new());
+    debug!(%peer, "等待握手帧");
     let first = timeout(connect_timeout, framed.next())
         .await
         .context("timed out waiting for handshake")?
@@ -115,13 +117,30 @@ async fn handle_connection(
         Message::Handshake(handshake) => handshake,
         other => bail!("expected handshake frame, got {other:?}"),
     };
-    debug!(%peer, target = %handshake.target, "收到握手");
+    debug!(
+        %peer,
+        target = %handshake.target,
+        token_len = handshake.token.len(),
+        "收到握手帧"
+    );
 
+    debug!(%peer, target = %handshake.target, "正在连接目标主机");
     let upstream = session::open_upstream(&handshake, &authenticator, connect_timeout)
         .await
         .with_context(|| format!("failed to establish session for {peer}"))?;
+    let upstream_local = upstream
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    debug!(
+        %peer,
+        target = %handshake.target,
+        upstream_local = %upstream_local,
+        "目标主机连接已建立"
+    );
     info!(%peer, target = %handshake.target, "会话已建立");
 
+    debug!(%peer, target = %handshake.target, "开始双向转发");
     let stats = relay::relay(framed, upstream, idle_timeout).await?;
     debug!(
         %peer,

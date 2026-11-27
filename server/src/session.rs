@@ -9,6 +9,7 @@ use loach_common::{
     protocol::{Handshake, PROTOCOL_VERSION},
 };
 use tokio::{net::TcpStream, time::timeout};
+use tracing::debug;
 
 /// 校验握手 token 是否是使用共享密钥对目标地址签名得到的。
 pub fn verify_handshake(handshake: &Handshake, authenticator: &Authenticator) -> bool {
@@ -25,14 +26,32 @@ pub async fn open_upstream(
     authenticator: &Authenticator,
     connect_timeout: Duration,
 ) -> Result<TcpStream> {
+    debug!(
+        target = %handshake.target,
+        version = handshake.version,
+        token_len = handshake.token.len(),
+        "开始校验握手"
+    );
     if handshake.version != PROTOCOL_VERSION {
+        debug!(
+            target = %handshake.target,
+            version = handshake.version,
+            "握手协议版本不匹配"
+        );
         bail!("unsupported protocol version: {}", handshake.version);
     }
     if !verify_handshake(handshake, authenticator) {
+        debug!(target = %handshake.target, "握手 token 校验失败");
         bail!("handshake authentication failed for {}", handshake.target);
     }
+    debug!(target = %handshake.target, "握手校验通过");
 
     let target = handshake.target.to_string();
+    debug!(
+        %target,
+        timeout_secs = connect_timeout.as_secs(),
+        "连接目标主机"
+    );
     let stream = timeout(connect_timeout, TcpStream::connect(&target))
         .await
         .with_context(|| format!("timed out connecting to {target}"))?
@@ -40,6 +59,7 @@ pub async fn open_upstream(
     stream
         .set_nodelay(true)
         .context("failed to set TCP_NODELAY")?;
+    debug!(%target, local = ?stream.local_addr().ok(), "目标主机连接成功");
     Ok(stream)
 }
 

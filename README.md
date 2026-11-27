@@ -77,6 +77,21 @@ cargo run -p loach-client -- config/client.toml
 > macOS / Windows 下请以管理员身份运行。Linux 会自动安装并清理 `route.cidrs` 对应的路由；
 > 其他平台目前需要手动配置路由（并确保服务端地址不经过 TUN，否则会形成流量回环）。
 
+# 日志排查
+默认只输出 `info` 级别日志。排查“包在哪一步丢失/失败”时，用 `RUST_LOG` 打开 `debug`
+（每条连接的关键阶段），需要逐包排查时使用 `trace`：
+
+```bash
+# 客户端：TUN 收发包、拦截连接、隧道连接/握手、双向转发各阶段
+RUST_LOG=loach_client=debug ./target/debug/loach-client config/client.toml
+
+# 服务端：接受连接、等待握手、鉴权、连接目标、转发与关闭各阶段
+RUST_LOG=loach_server=debug ./target/debug/loach-server config/server.toml
+
+# 逐包日志（流量较大时慎用）
+RUST_LOG=loach_client=trace,loach_server=trace ./target/debug/loach-client config/client.toml
+```
+
 # 当前进度
 - [x] Cargo workspace 与 `common` / `client` / `server` 基础结构
 - [x] 隧道协议帧、帧编解码与握手鉴权（HMAC-SHA256）

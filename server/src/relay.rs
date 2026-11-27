@@ -11,6 +11,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::codec::Framed;
+use tracing::{debug, trace};
 
 const RELAY_BUFFER_SIZE: usize = 16 * 1024;
 
@@ -46,23 +47,29 @@ where
                 .await
                 .context("timed out waiting for tunnel data")?
             else {
+                debug!(bytes = total, "隧道连接已结束");
                 break;
             };
 
             match frame.context("failed to decode tunnel frame")? {
                 Message::Data(payload) => {
                     total += payload.len() as u64;
+                    trace!(len = payload.len(), total, "隧道 -> 目标数据帧");
                     upstream_write
                         .write_all(&payload)
                         .await
                         .context("failed to write to upstream")?;
                 }
-                Message::Close => break,
+                Message::Close => {
+                    debug!(bytes = total, "收到客户端 Close 帧");
+                    break;
+                }
                 Message::Handshake(_) => {
                     bail!("unexpected handshake frame after session was established")
                 }
             }
         }
+        debug!(bytes = total, "关闭目标连接写方向");
         upstream_write
             .shutdown()
             .await
@@ -79,9 +86,11 @@ where
                 .context("timed out waiting for upstream data")?
                 .context("failed to read from upstream")?;
             if read == 0 {
+                debug!(bytes = total, "目标主机读到 EOF，发送 Close 帧");
                 break;
             }
             total += read as u64;
+            trace!(len = read, total, "目标 -> 隧道数据帧");
             tunnel_sink
                 .send(Message::Data(Bytes::copy_from_slice(&buffer[..read])))
                 .await

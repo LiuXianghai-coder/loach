@@ -1,0 +1,168 @@
+//! 服务端配置解析与校验。
+
+use std::{fs, net::SocketAddr, path::Path};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+const DEFAULT_CONNECT_SECS: u64 = 10;
+const DEFAULT_IDLE_SECS: u64 = 300;
+
+/// 服务端完整配置。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    pub server: ServerSection,
+    #[serde(default)]
+    pub timeout: TimeoutConfig,
+}
+
+/// 监听配置。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSection {
+    /// 监听地址，格式为 `ip:port`。
+    pub listen: String,
+    /// 与客户端共享的密钥。
+    pub token: String,
+}
+
+/// 超时配置（秒）。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TimeoutConfig {
+    /// 等待握手以及连接目标主机的超时时间。
+    #[serde(default = "default_connect_secs")]
+    pub connect_secs: u64,
+    /// 会话空闲超时时间。
+    #[serde(default = "default_idle_secs")]
+    pub idle_secs: u64,
+}
+
+impl Default for TimeoutConfig {
+    fn default() -> Self {
+        Self {
+            connect_secs: DEFAULT_CONNECT_SECS,
+            idle_secs: DEFAULT_IDLE_SECS,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// 读取并校验配置文件。
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read server config `{}`", path.display()))?;
+        Self::parse(&text)
+    }
+
+    /// 解析并校验配置文本。
+    pub fn parse(text: &str) -> Result<Self> {
+        let config: Self = toml::from_str(text).context("failed to parse server config")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 校验配置字段的合法性。
+    pub fn validate(&self) -> Result<()> {
+        self.server
+            .listen
+            .parse::<SocketAddr>()
+            .with_context(|| format!("invalid server.listen `{}`", self.server.listen))?;
+        if self.server.token.trim().is_empty() {
+            bail!("server.token must not be empty");
+        }
+        if self.timeout.connect_secs == 0 {
+            bail!("timeout.connect_secs must be greater than 0");
+        }
+        if self.timeout.idle_secs == 0 {
+            bail!("timeout.idle_secs must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
+fn default_connect_secs() -> u64 {
+    DEFAULT_CONNECT_SECS
+}
+
+fn default_idle_secs() -> u64 {
+    DEFAULT_IDLE_SECS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[server]
+listen = "0.0.0.0:8443"
+token = "secret"
+
+[timeout]
+connect_secs = 5
+idle_secs = 120
+"#;
+
+    #[test]
+    fn parses_sample_config() {
+        let config = ServerConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.server.listen, "0.0.0.0:8443");
+        assert_eq!(config.server.token, "secret");
+        assert_eq!(config.timeout.connect_secs, 5);
+        assert_eq!(config.timeout.idle_secs, 120);
+    }
+
+    #[test]
+    fn applies_default_timeouts() {
+        let config = ServerConfig::parse(
+            r#"
+[server]
+listen = "127.0.0.1:8443"
+token = "secret"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.timeout, TimeoutConfig::default());
+        assert_eq!(config.timeout.connect_secs, DEFAULT_CONNECT_SECS);
+        assert_eq!(config.timeout.idle_secs, DEFAULT_IDLE_SECS);
+    }
+
+    #[test]
+    fn rejects_invalid_listen_address() {
+        let text = SAMPLE.replace("0.0.0.0:8443", "localhost");
+        assert!(ServerConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_token() {
+        let text = SAMPLE.replace(r#"token = "secret""#, r#"token = """#);
+        let error = ServerConfig::parse(&text).unwrap_err();
+        assert!(error.to_string().contains("server.token"));
+    }
+
+    #[test]
+    fn rejects_zero_timeouts() {
+        assert!(
+            ServerConfig::parse(&SAMPLE.replace("connect_secs = 5", "connect_secs = 0")).is_err()
+        );
+        assert!(ServerConfig::parse(&SAMPLE.replace("idle_secs = 120", "idle_secs = 0")).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = format!("{SAMPLE}\n[unknown]\nvalue = 1\n");
+        assert!(ServerConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn loads_config_from_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("server.toml");
+        fs::write(&path, SAMPLE).unwrap();
+
+        let config = ServerConfig::load(&path).unwrap();
+        assert_eq!(config.server.listen, "0.0.0.0:8443");
+    }
+}

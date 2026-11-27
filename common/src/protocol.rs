@@ -1,0 +1,567 @@
+//! 隧道协议帧定义。
+//!
+//! 每一帧以 1 字节的消息类型开始，外层由 [`crate::codec::TunnelCodec`]
+//! 使用 4 字节大端长度前缀分帧。
+//!
+//! 握手帧布局：
+//!
+//! ```text
+//! | 0x01 | version:u8 | addr_type:u8 | addr | port:u16 | token_len:u8 | token |
+//! ```
+//!
+//! 数据帧布局：
+//!
+//! ```text
+//! | 0x02 | payload... |
+//! ```
+//!
+//! 关闭帧用于表示发送方不会再发送数据（半关闭），布局：
+//!
+//! ```text
+//! | 0x03 |
+//! ```
+
+use std::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    str::FromStr,
+};
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use thiserror::Error;
+
+/// 当前协议版本。
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// 单帧最大长度（外层长度前缀允许的最大值）。
+pub const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
+
+/// token 最大长度，受 `token_len:u8` 限制。
+pub const MAX_TOKEN_LENGTH: usize = u8::MAX as usize;
+
+/// 域名最大长度，受 `domain_len:u8` 限制。
+pub const MAX_DOMAIN_LENGTH: usize = u8::MAX as usize;
+
+const TAG_HANDSHAKE: u8 = 0x01;
+const TAG_DATA: u8 = 0x02;
+const TAG_CLOSE: u8 = 0x03;
+
+const ADDR_IPV4: u8 = 0x01;
+const ADDR_IPV6: u8 = 0x02;
+const ADDR_DOMAIN: u8 = 0x03;
+
+/// 代理目标地址。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TargetAddr {
+    /// IPv4 地址与端口。
+    Ipv4(Ipv4Addr, u16),
+    /// IPv6 地址与端口。
+    Ipv6(Ipv6Addr, u16),
+    /// 域名与端口，由服务端负责解析。
+    Domain { host: String, port: u16 },
+}
+
+impl TargetAddr {
+    /// 返回目标端口。
+    pub fn port(&self) -> u16 {
+        match self {
+            TargetAddr::Ipv4(_, port) | TargetAddr::Ipv6(_, port) => *port,
+            TargetAddr::Domain { port, .. } => *port,
+        }
+    }
+
+    /// 将地址编码为 `[addr_type | addr | port]`，不包含消息类型。
+    ///
+    /// 该函数也被用于生成握手 token 的签名原文，因此客户端与服务端
+    /// 必须使用完全相同的编码。
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        match self {
+            TargetAddr::Ipv4(ip, port) => {
+                validate_port(*port)?;
+                dst.put_u8(ADDR_IPV4);
+                dst.put_slice(&ip.octets());
+                dst.put_u16(*port);
+            }
+            TargetAddr::Ipv6(ip, port) => {
+                validate_port(*port)?;
+                dst.put_u8(ADDR_IPV6);
+                dst.put_slice(&ip.octets());
+                dst.put_u16(*port);
+            }
+            TargetAddr::Domain { host, port } => {
+                validate_port(*port)?;
+                validate_domain(host)?;
+                dst.put_u8(ADDR_DOMAIN);
+                dst.put_u8(host.len() as u8);
+                dst.put_slice(host.as_bytes());
+                dst.put_u16(*port);
+            }
+        }
+        Ok(())
+    }
+
+    /// 从 `[addr_type | addr | port]` 解码目标地址。
+    pub fn decode(src: &mut Bytes) -> Result<Self, ProtocolError> {
+        match take_u8(src)? {
+            ADDR_IPV4 => {
+                let octets = take_array::<4>(src)?;
+                let port = take_u16(src)?;
+                validate_port(port)?;
+                Ok(TargetAddr::Ipv4(Ipv4Addr::from(octets), port))
+            }
+            ADDR_IPV6 => {
+                let octets = take_array::<16>(src)?;
+                let port = take_u16(src)?;
+                validate_port(port)?;
+                Ok(TargetAddr::Ipv6(Ipv6Addr::from(octets), port))
+            }
+            ADDR_DOMAIN => {
+                let len = take_u8(src)? as usize;
+                if len == 0 {
+                    return Err(ProtocolError::InvalidDomain);
+                }
+                let raw = take_bytes(src, len)?;
+                let host = std::str::from_utf8(&raw)
+                    .map_err(|_| ProtocolError::InvalidDomain)?
+                    .to_owned();
+                validate_domain(&host)?;
+                let port = take_u16(src)?;
+                validate_port(port)?;
+                Ok(TargetAddr::Domain { host, port })
+            }
+            other => Err(ProtocolError::UnknownAddressType(other)),
+        }
+    }
+}
+
+impl From<SocketAddr> for TargetAddr {
+    fn from(addr: SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V4(v4) => TargetAddr::Ipv4(*v4.ip(), v4.port()),
+            SocketAddr::V6(v6) => TargetAddr::Ipv6(*v6.ip(), v6.port()),
+        }
+    }
+}
+
+impl FromStr for TargetAddr {
+    type Err = ProtocolError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Ok(addr) = value.parse::<SocketAddr>() {
+            return Ok(TargetAddr::from(addr));
+        }
+
+        let (host, port) = value
+            .rsplit_once(':')
+            .ok_or_else(|| ProtocolError::InvalidAddress(value.to_owned()))?;
+        if host.is_empty() || host.contains(':') {
+            return Err(ProtocolError::InvalidAddress(value.to_owned()));
+        }
+        let port: u16 = port
+            .parse()
+            .map_err(|_| ProtocolError::InvalidAddress(value.to_owned()))?;
+        validate_port(port)?;
+        validate_domain(host)?;
+        Ok(TargetAddr::Domain {
+            host: host.to_owned(),
+            port,
+        })
+    }
+}
+
+impl fmt::Display for TargetAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TargetAddr::Ipv4(ip, port) => write!(f, "{ip}:{port}"),
+            TargetAddr::Ipv6(ip, port) => write!(f, "[{ip}]:{port}"),
+            TargetAddr::Domain { host, port } => write!(f, "{host}:{port}"),
+        }
+    }
+}
+
+/// 握手帧：校验 token 并声明本次会话的目标地址。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handshake {
+    pub version: u8,
+    pub target: TargetAddr,
+    pub token: Bytes,
+}
+
+impl Handshake {
+    /// 使用当前协议版本构造握手帧。
+    pub fn new(target: TargetAddr, token: impl Into<Bytes>) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            target,
+            token: token.into(),
+        }
+    }
+}
+
+/// 隧道消息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Handshake(Handshake),
+    Data(Bytes),
+    Close,
+}
+
+impl Message {
+    /// 将消息编码为帧体（不含外层长度前缀）。
+    pub fn encode(&self, dst: &mut BytesMut) -> Result<(), ProtocolError> {
+        match self {
+            Message::Handshake(handshake) => {
+                if handshake.version != PROTOCOL_VERSION {
+                    return Err(ProtocolError::UnsupportedVersion(handshake.version));
+                }
+                if handshake.token.len() > MAX_TOKEN_LENGTH {
+                    return Err(ProtocolError::TokenTooLong(handshake.token.len()));
+                }
+                dst.put_u8(TAG_HANDSHAKE);
+                dst.put_u8(handshake.version);
+                handshake.target.encode(dst)?;
+                dst.put_u8(handshake.token.len() as u8);
+                dst.put_slice(&handshake.token);
+            }
+            Message::Data(payload) => {
+                dst.put_u8(TAG_DATA);
+                dst.put_slice(payload);
+            }
+            Message::Close => dst.put_u8(TAG_CLOSE),
+        }
+        Ok(())
+    }
+
+    /// 从帧体（不含外层长度前缀）解码消息。
+    pub fn decode(mut src: Bytes) -> Result<Self, ProtocolError> {
+        if src.is_empty() {
+            return Err(ProtocolError::Empty);
+        }
+        match take_u8(&mut src)? {
+            TAG_HANDSHAKE => {
+                let version = take_u8(&mut src)?;
+                if version != PROTOCOL_VERSION {
+                    return Err(ProtocolError::UnsupportedVersion(version));
+                }
+                let target = TargetAddr::decode(&mut src)?;
+                let token_len = take_u8(&mut src)? as usize;
+                let token = take_bytes(&mut src, token_len)?;
+                ensure_fully_consumed(&src)?;
+                Ok(Message::Handshake(Handshake {
+                    version,
+                    target,
+                    token,
+                }))
+            }
+            TAG_DATA => Ok(Message::Data(src)),
+            TAG_CLOSE => {
+                ensure_fully_consumed(&src)?;
+                Ok(Message::Close)
+            }
+            other => Err(ProtocolError::UnknownTag(other)),
+        }
+    }
+}
+
+/// 协议解析错误。
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProtocolError {
+    #[error("frame is empty")]
+    Empty,
+    #[error("unknown message tag: {0:#04x}")]
+    UnknownTag(u8),
+    #[error("unknown address type: {0:#04x}")]
+    UnknownAddressType(u8),
+    #[error("truncated frame")]
+    Truncated,
+    #[error("trailing bytes after message: {0}")]
+    TrailingBytes(usize),
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedVersion(u8),
+    #[error("invalid port: {0}")]
+    InvalidPort(u16),
+    #[error("invalid domain name")]
+    InvalidDomain,
+    #[error("domain name too long: {0} bytes")]
+    DomainTooLong(usize),
+    #[error("token too long: {0} bytes")]
+    TokenTooLong(usize),
+    #[error("invalid target address: {0}")]
+    InvalidAddress(String),
+}
+
+fn validate_port(port: u16) -> Result<(), ProtocolError> {
+    if port == 0 {
+        return Err(ProtocolError::InvalidPort(port));
+    }
+    Ok(())
+}
+
+fn validate_domain(host: &str) -> Result<(), ProtocolError> {
+    if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+        return Err(ProtocolError::InvalidDomain);
+    }
+    if host.len() > MAX_DOMAIN_LENGTH {
+        return Err(ProtocolError::DomainTooLong(host.len()));
+    }
+    Ok(())
+}
+
+fn take_u8(src: &mut Bytes) -> Result<u8, ProtocolError> {
+    if src.remaining() < 1 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(src.get_u8())
+}
+
+fn take_u16(src: &mut Bytes) -> Result<u16, ProtocolError> {
+    if src.remaining() < 2 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(src.get_u16())
+}
+
+fn take_array<const N: usize>(src: &mut Bytes) -> Result<[u8; N], ProtocolError> {
+    if src.remaining() < N {
+        return Err(ProtocolError::Truncated);
+    }
+    let mut out = [0u8; N];
+    src.copy_to_slice(&mut out);
+    Ok(out)
+}
+
+fn take_bytes(src: &mut Bytes, len: usize) -> Result<Bytes, ProtocolError> {
+    if src.remaining() < len {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(src.split_to(len))
+}
+
+fn ensure_fully_consumed(src: &Bytes) -> Result<(), ProtocolError> {
+    if src.has_remaining() {
+        return Err(ProtocolError::TrailingBytes(src.remaining()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encoded_target(target: &TargetAddr) -> Bytes {
+        let mut buffer = BytesMut::new();
+        target.encode(&mut buffer).unwrap();
+        buffer.freeze()
+    }
+
+    fn decode_target(target: &TargetAddr) -> TargetAddr {
+        let mut bytes = encoded_target(target);
+        let decoded = TargetAddr::decode(&mut bytes).unwrap();
+        assert!(!bytes.has_remaining());
+        decoded
+    }
+
+    fn assert_message_roundtrip(message: &Message) {
+        let mut buffer = BytesMut::new();
+        message.encode(&mut buffer).unwrap();
+        assert_eq!(Message::decode(buffer.freeze()).unwrap(), *message);
+    }
+
+    #[test]
+    fn ipv4_target_roundtrip() {
+        let target = TargetAddr::Ipv4(Ipv4Addr::new(93, 184, 216, 34), 80);
+        assert_eq!(decode_target(&target), target);
+    }
+
+    #[test]
+    fn ipv6_target_roundtrip() {
+        let target = TargetAddr::Ipv6("2001:db8::1".parse().unwrap(), 8443);
+        assert_eq!(decode_target(&target), target);
+    }
+
+    #[test]
+    fn domain_target_roundtrip() {
+        let target = TargetAddr::Domain {
+            host: "example.com".to_owned(),
+            port: 443,
+        };
+        assert_eq!(decode_target(&target), target);
+    }
+
+    #[test]
+    fn parses_ip_and_domain_targets() {
+        assert_eq!(
+            "127.0.0.1:80".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 80)
+        );
+        assert_eq!(
+            "[::1]:443".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Ipv6(Ipv6Addr::LOCALHOST, 443)
+        );
+        assert_eq!(
+            "example.com:443".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Domain {
+                host: "example.com".to_owned(),
+                port: 443,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_targets() {
+        for input in [
+            "example.com",
+            ":80",
+            "example.com:0",
+            "::1:80",
+            "example.com:not-a-port",
+            "example.com:70000",
+        ] {
+            assert!(
+                input.parse::<TargetAddr>().is_err(),
+                "`{input}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn formats_targets_for_display() {
+        assert_eq!(
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 80).to_string(),
+            "127.0.0.1:80"
+        );
+        assert_eq!(
+            "[::1]:443".parse::<TargetAddr>().unwrap().to_string(),
+            "[::1]:443"
+        );
+        assert_eq!(
+            "example.com:8080"
+                .parse::<TargetAddr>()
+                .unwrap()
+                .to_string(),
+            "example.com:8080"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_port_on_encode() {
+        let mut buffer = BytesMut::new();
+        assert_eq!(
+            TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 0)
+                .encode(&mut buffer)
+                .unwrap_err(),
+            ProtocolError::InvalidPort(0)
+        );
+    }
+
+    #[test]
+    fn rejects_too_long_domain() {
+        let target = TargetAddr::Domain {
+            host: "a".repeat(MAX_DOMAIN_LENGTH + 1),
+            port: 80,
+        };
+        let mut buffer = BytesMut::new();
+        assert!(matches!(
+            target.encode(&mut buffer),
+            Err(ProtocolError::DomainTooLong(_))
+        ));
+    }
+
+    #[test]
+    fn handshake_roundtrip() {
+        let target = "example.com:443".parse().unwrap();
+        let message = Message::Handshake(Handshake::new(target, Bytes::from_static(b"token")));
+        assert_message_roundtrip(&message);
+    }
+
+    #[test]
+    fn data_and_close_roundtrip() {
+        assert_message_roundtrip(&Message::Data(Bytes::from_static(b"hello")));
+        assert_message_roundtrip(&Message::Data(Bytes::new()));
+        assert_message_roundtrip(&Message::Close);
+    }
+
+    #[test]
+    fn empty_frame_is_rejected() {
+        assert_eq!(
+            Message::decode(Bytes::new()).unwrap_err(),
+            ProtocolError::Empty
+        );
+    }
+
+    #[test]
+    fn unknown_tag_is_rejected() {
+        assert_eq!(
+            Message::decode(Bytes::from_static(&[0xAA])).unwrap_err(),
+            ProtocolError::UnknownTag(0xAA)
+        );
+    }
+
+    #[test]
+    fn unsupported_version_is_rejected() {
+        let bytes = Bytes::from_static(&[0x01, 99, 0x01, 127, 0, 0, 1, 0, 80, 0]);
+        assert_eq!(
+            Message::decode(bytes).unwrap_err(),
+            ProtocolError::UnsupportedVersion(99)
+        );
+    }
+
+    #[test]
+    fn truncated_frames_are_rejected() {
+        let target = "example.com:443".parse().unwrap();
+        let message = Message::Handshake(Handshake::new(target, Bytes::from_static(b"token")));
+        let mut buffer = BytesMut::new();
+        message.encode(&mut buffer).unwrap();
+        let full = buffer.freeze();
+
+        for length in 1..full.len() {
+            assert!(
+                Message::decode(full.slice(..length)).is_err(),
+                "a frame truncated to {length} bytes must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_bytes_are_rejected() {
+        let mut buffer = BytesMut::new();
+        Message::Close.encode(&mut buffer).unwrap();
+        buffer.put_u8(0x00);
+        assert_eq!(
+            Message::decode(buffer.freeze()).unwrap_err(),
+            ProtocolError::TrailingBytes(1)
+        );
+    }
+
+    #[test]
+    fn invalid_domain_utf8_is_rejected() {
+        let bytes = Bytes::from_static(&[0x01, PROTOCOL_VERSION, 0x03, 2, 0xFF, 0xFE, 0, 80, 0]);
+        assert_eq!(
+            Message::decode(bytes).unwrap_err(),
+            ProtocolError::InvalidDomain
+        );
+    }
+
+    #[test]
+    fn zero_port_on_wire_is_rejected() {
+        let bytes = Bytes::from_static(&[0x01, PROTOCOL_VERSION, 0x01, 127, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(
+            Message::decode(bytes).unwrap_err(),
+            ProtocolError::InvalidPort(0)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_handshake_version_on_encode() {
+        let mut buffer = BytesMut::new();
+        let message = Message::Handshake(Handshake {
+            version: 2,
+            target: "example.com:80".parse().unwrap(),
+            token: Bytes::new(),
+        });
+        assert_eq!(
+            message.encode(&mut buffer).unwrap_err(),
+            ProtocolError::UnsupportedVersion(2)
+        );
+    }
+}

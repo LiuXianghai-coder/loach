@@ -1,0 +1,13 @@
+# Loach 服务端配置
+
+[server]
+# 监听地址，格式为 ip:port
+listen = "0.0.0.0:8443"
+# 与客户端共享的密钥，务必修改
+token = "change-me"
+
+[timeout]
+# 等待握手以及连接目标主机的超时时间（秒）
+connect_secs = 10
+# 会话空闲超时时间（秒）
+idle_secs = 300

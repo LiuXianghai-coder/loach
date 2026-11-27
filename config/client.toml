@@ -1,0 +1,21 @@
+# Loach 客户端配置
+
+[server]
+# 服务端地址，格式为 host:port
+address = "127.0.0.1:8443"
+# 与服务端共享的密钥，务必修改
+token = "change-me"
+
+[tun]
+# TUN 虚拟网卡名称（Windows 下由系统分配，可忽略）
+name = "loach0"
+# 虚拟网卡 MTU，最小 1280
+mtu = 1500
+# 虚拟网卡地址，CIDR 格式
+address = "10.88.0.1/24"
+
+[route]
+# 需要走代理的网段
+cidrs = ["0.0.0.0/0"]
+# 不经过代理的网段
+exclude = ["127.0.0.0/8"]

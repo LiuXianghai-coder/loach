@@ -21,18 +21,22 @@ loach/
 ├── client/                     # 客户端二进制程序（运行在本地主机）
 │   ├── Cargo.toml
 │   └── src/
+│       ├── lib.rs              # 客户端模块入口
 │       ├── main.rs             # 入口、日志初始化、配置加载
+│       ├── config.rs           # 客户端配置解析与校验
 │       ├── interceptor/        # 流量拦截层
 │       │   ├── mod.rs
 │       │   ├── tun.rs          # (方案A) TUN 设备读写与用户态协议栈转换
 │       │   └── tproxy.rs       # (方案B) Linux 透明代理与 SO_ORIGINAL_DST 提取
-│       └── tunnel.rs           # 与 Server 建立长连接/连接池、多路复用转发
+│       └── tunnel.rs           # 与 Server 建立连接、握手与隧道转发
 └── server/                     # 服务端二进制程序（运行在远程代理服务器）
     ├── Cargo.toml
     └── src/
+        ├── lib.rs              # 服务端模块入口
         ├── main.rs             # 入口、端口监听、优雅停机（Graceful Shutdown）
-        ├── session.rs          # 解析 Client 发来的目标地址，发起真实 TCP 连接
-        └── relay.rs            # 双向全双工数据转发（tokio::io::copy_bidirectional）
+        ├── config.rs           # 服务端配置解析与校验
+        ├── session.rs          # 校验握手，解析目标地址并发起真实 TCP 连接
+        └── relay.rs            # 双向全双工数据转发（隧道帧 <-> TCP 流）
 ```
 
 # 技术栈
@@ -51,3 +55,29 @@ loach/
 2. 隧道封装（Client -> Server）：Client 与 Server 建立加密连接（如 TLS），先发送一个握手头帧（包含校验 Token、目标 IP 和端口），随后源源不断地转发应用层 TCP 载荷。
 3. 代为请求（Server -> Target）：Server 校验 Token 并解析出目标地址 93.184.216.34:80，使用 TcpStream::connect 向真实目标服务器建立连接。
 4. 双向透传（Full-Duplex Relay）：连接建立后，Server 调用 tokio::io::copy_bidirectional，将 Client 的请求发给目标服务器，同时将目标服务器的 HTTP 响应原路写回隧道，最终返回给本机浏览器
+
+# 快速开始
+```bash
+# 编译整个 workspace
+cargo build
+
+# 运行全部单元测试
+cargo test --workspace
+
+# 启动服务端（默认读取 config/server.toml）
+cargo run -p loach-server -- config/server.toml
+
+# 启动客户端（默认读取 config/client.toml）
+cargo run -p loach-client -- config/client.toml
+```
+
+# 当前进度
+- [x] Cargo workspace 与 `common` / `client` / `server` 基础结构
+- [x] 隧道协议帧、帧编解码与握手鉴权（HMAC-SHA256）
+- [x] 客户端 / 服务端配置解析与校验
+- [x] 服务端握手校验、连接目标主机与双向数据转发
+- [x] 客户端握手连接
+- [ ] 客户端 TUN 虚拟网卡拦截（`interceptor::tun`）
+- [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
+- [ ] TLS 传输加密与 yamux 多路复用
+- [ ] 握手 token 加入时间戳 / nonce 防重放

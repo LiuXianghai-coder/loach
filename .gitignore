@@ -1,3 +1,7 @@
 /target
 
 .idea/
+
+# 本地配置（可能包含真实密钥）
+config/*.local.toml
+*.log

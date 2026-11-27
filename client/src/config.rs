@@ -1,0 +1,228 @@
+//! 客户端配置解析与校验。
+
+use std::{fs, net::IpAddr, path::Path, str::FromStr};
+
+use anyhow::{Context, Result, bail};
+use loach_common::protocol::TargetAddr;
+use serde::Deserialize;
+
+/// TUN 网卡允许的最小 MTU（IPv6 要求）。
+pub const MIN_TUN_MTU: u16 = 1280;
+
+const DEFAULT_TUN_NAME: &str = "loach0";
+const DEFAULT_TUN_MTU: u16 = 1500;
+
+/// 客户端完整配置。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConfig {
+    pub server: ClientServerConfig,
+    pub tun: TunConfig,
+    #[serde(default)]
+    pub route: RouteConfig,
+}
+
+/// 服务端连接配置。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientServerConfig {
+    /// 服务端地址，格式为 `host:port`。
+    pub address: String,
+    /// 与服务端共享的密钥。
+    pub token: String,
+}
+
+/// TUN 虚拟网卡配置。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TunConfig {
+    /// 虚拟网卡名称，Windows 下由系统分配，可忽略。
+    #[serde(default = "default_tun_name")]
+    pub name: String,
+    /// 虚拟网卡 MTU。
+    #[serde(default = "default_tun_mtu")]
+    pub mtu: u16,
+    /// 虚拟网卡地址，CIDR 格式，例如 `10.88.0.1/24`。
+    pub address: String,
+}
+
+/// 路由规则。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    /// 需要走代理的网段，空表示不添加路由。
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+    /// 不经过代理的网段。
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+impl ClientConfig {
+    /// 读取并校验配置文件。
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read client config `{}`", path.display()))?;
+        Self::parse(&text)
+    }
+
+    /// 解析并校验配置文本。
+    pub fn parse(text: &str) -> Result<Self> {
+        let config: Self = toml::from_str(text).context("failed to parse client config")?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 校验配置字段的合法性。
+    pub fn validate(&self) -> Result<()> {
+        TargetAddr::from_str(&self.server.address)
+            .with_context(|| format!("invalid server.address `{}`", self.server.address))?;
+        if self.server.token.trim().is_empty() {
+            bail!("server.token must not be empty");
+        }
+        if self.tun.name.trim().is_empty() {
+            bail!("tun.name must not be empty");
+        }
+        if self.tun.mtu < MIN_TUN_MTU {
+            bail!(
+                "tun.mtu must be at least {MIN_TUN_MTU}, got {}",
+                self.tun.mtu
+            );
+        }
+        parse_cidr(&self.tun.address)
+            .with_context(|| format!("invalid tun.address `{}`", self.tun.address))?;
+        for cidr in self.route.cidrs.iter().chain(&self.route.exclude) {
+            parse_cidr(cidr).with_context(|| format!("invalid route CIDR `{cidr}`"))?;
+        }
+        Ok(())
+    }
+}
+
+fn default_tun_name() -> String {
+    DEFAULT_TUN_NAME.to_owned()
+}
+
+fn default_tun_mtu() -> u16 {
+    DEFAULT_TUN_MTU
+}
+
+fn parse_cidr(value: &str) -> Result<(IpAddr, u8)> {
+    let (address, prefix) = value
+        .split_once('/')
+        .with_context(|| format!("CIDR `{value}` must contain `/`"))?;
+    let address: IpAddr = address
+        .parse()
+        .with_context(|| format!("invalid IP address in CIDR `{value}`"))?;
+    let prefix: u8 = prefix
+        .parse()
+        .with_context(|| format!("invalid prefix length in CIDR `{value}`"))?;
+    let max_prefix = if address.is_ipv4() { 32 } else { 128 };
+    if prefix > max_prefix {
+        bail!("prefix length {prefix} in CIDR `{value}` exceeds {max_prefix}");
+    }
+    Ok((address, prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[server]
+address = "127.0.0.1:8443"
+token = "secret"
+
+[tun]
+name = "loach0"
+mtu = 1500
+address = "10.88.0.1/24"
+
+[route]
+cidrs = ["0.0.0.0/0"]
+exclude = ["127.0.0.0/8"]
+"#;
+
+    #[test]
+    fn parses_sample_config() {
+        let config = ClientConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.server.address, "127.0.0.1:8443");
+        assert_eq!(config.server.token, "secret");
+        assert_eq!(config.tun.name, "loach0");
+        assert_eq!(config.tun.mtu, 1500);
+        assert_eq!(config.tun.address, "10.88.0.1/24");
+        assert_eq!(config.route.cidrs, ["0.0.0.0/0"]);
+        assert_eq!(config.route.exclude, ["127.0.0.0/8"]);
+    }
+
+    #[test]
+    fn applies_defaults_for_optional_fields() {
+        let config = ClientConfig::parse(
+            r#"
+[server]
+address = "example.com:8443"
+token = "secret"
+
+[tun]
+address = "10.88.0.1/24"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.tun.name, DEFAULT_TUN_NAME);
+        assert_eq!(config.tun.mtu, DEFAULT_TUN_MTU);
+        assert_eq!(config.route, RouteConfig::default());
+    }
+
+    #[test]
+    fn rejects_empty_token() {
+        let text = SAMPLE.replace(r#"token = "secret""#, r#"token = "  ""#);
+        let error = ClientConfig::parse(&text).unwrap_err();
+        assert!(error.to_string().contains("server.token"));
+    }
+
+    #[test]
+    fn rejects_invalid_server_address() {
+        let text = SAMPLE.replace("127.0.0.1:8443", "not-an-address");
+        assert!(ClientConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_small_mtu() {
+        let text = SAMPLE.replace("mtu = 1500", "mtu = 900");
+        let error = ClientConfig::parse(&text).unwrap_err();
+        assert!(error.to_string().contains("tun.mtu"));
+    }
+
+    #[test]
+    fn rejects_invalid_cidrs() {
+        for cidr in ["10.88.0.1", "10.88.0.1/33", "::1/129", "not-a-cidr/24"] {
+            let text = SAMPLE.replace("10.88.0.1/24", cidr);
+            assert!(
+                ClientConfig::parse(&text).is_err(),
+                "`{cidr}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_route_cidr() {
+        let text = SAMPLE.replace(r#""127.0.0.0/8""#, r#""127.0.0.0/99""#);
+        assert!(ClientConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let text = format!("{SAMPLE}\n[unknown]\nvalue = 1\n");
+        assert!(ClientConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn loads_config_from_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("client.toml");
+        fs::write(&path, SAMPLE).unwrap();
+
+        let config = ClientConfig::load(&path).unwrap();
+        assert_eq!(config.server.address, "127.0.0.1:8443");
+    }
+}

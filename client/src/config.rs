@@ -107,7 +107,7 @@ fn default_tun_mtu() -> u16 {
     DEFAULT_TUN_MTU
 }
 
-fn parse_cidr(value: &str) -> Result<(IpAddr, u8)> {
+pub(crate) fn parse_cidr(value: &str) -> Result<(IpAddr, u8)> {
     let (address, prefix) = value
         .split_once('/')
         .with_context(|| format!("CIDR `{value}` must contain `/`"))?;

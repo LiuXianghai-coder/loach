@@ -1,27 +1,29 @@
-//! 与 Server 建立隧道连接并完成握手。
-//!
-//! 完整的本地流量双向转发（把 TUN/TProxy 拦截到的流接入隧道）
-//! 将在流量拦截层实现后补齐，见 `interceptor` 模块。
+//! 与 Server 建立隧道连接、完成握手，并在本地流与隧道之间双向转发。
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::{Bytes, BytesMut};
-use futures_util::SinkExt;
+use futures_util::{SinkExt, StreamExt};
 use loach_common::{
     codec::TunnelCodec,
     crypto::Authenticator,
     protocol::{Handshake, Message, TargetAddr},
 };
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+};
 use tokio_util::codec::Framed;
+use tracing::debug;
+
+const RELAY_BUFFER_SIZE: usize = 16 * 1024;
 
 /// 一条已握手的隧道连接。
-#[derive(Debug)]
-pub struct Tunnel {
-    framed: Framed<TcpStream, TunnelCodec>,
+pub struct Tunnel<T> {
+    framed: Framed<T, TunnelCodec>,
     target: TargetAddr,
 }
 
-impl Tunnel {
+impl Tunnel<TcpStream> {
     /// 连接服务端并发送握手帧。
     ///
     /// token 是对目标地址做 HMAC-SHA256 得到的签名，服务端会用相同密钥校验。
@@ -55,24 +57,96 @@ impl Tunnel {
 
         Ok(Self { framed, target })
     }
+}
 
+impl<T> Tunnel<T> {
     /// 本次会话的目标地址。
     pub fn target(&self) -> &TargetAddr {
         &self.target
     }
 
     /// 取出底层带帧连接，供流量转发层使用。
-    pub fn into_inner(self) -> Framed<TcpStream, TunnelCodec> {
+    pub fn into_inner(self) -> Framed<T, TunnelCodec> {
         self.framed
+    }
+}
+
+impl<T> Tunnel<T>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    /// 在本地流与隧道之间做双向转发。
+    ///
+    /// 本地流读到 EOF 时向服务端发送 [`Message::Close`]（半关闭）；
+    /// 服务端发送 [`Message::Close`] 时关闭本地流的写方向。
+    pub async fn relay<S>(self, local: S) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let target = self.target;
+        let (mut tunnel_sink, mut tunnel_stream) = self.framed.split();
+        let (mut local_read, mut local_write) = tokio::io::split(local);
+
+        let local_to_tunnel = async {
+            let mut buffer = vec![0u8; RELAY_BUFFER_SIZE];
+            loop {
+                let read = local_read
+                    .read(&mut buffer)
+                    .await
+                    .context("failed to read from local stream")?;
+                if read == 0 {
+                    break;
+                }
+                tunnel_sink
+                    .send(Message::Data(Bytes::copy_from_slice(&buffer[..read])))
+                    .await
+                    .context("failed to send data through tunnel")?;
+            }
+            tunnel_sink
+                .send(Message::Close)
+                .await
+                .context("failed to send close frame")?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let tunnel_to_local = async {
+            loop {
+                let Some(frame) = tunnel_stream.next().await else {
+                    break;
+                };
+                match frame.context("failed to decode tunnel frame")? {
+                    Message::Data(payload) => local_write
+                        .write_all(&payload)
+                        .await
+                        .context("failed to write to local stream")?,
+                    Message::Close => {
+                        local_write
+                            .shutdown()
+                            .await
+                            .context("failed to shut down local writer")?;
+                        break;
+                    }
+                    Message::Handshake(_) => {
+                        bail!("unexpected handshake frame after session was established")
+                    }
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+
+        tokio::try_join!(local_to_tunnel, tunnel_to_local)?;
+        debug!(%target, "隧道转发结束");
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::StreamExt;
     use loach_common::protocol::PROTOCOL_VERSION;
+    use std::time::Duration;
     use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     #[tokio::test]
     async fn sends_valid_signed_handshake() {
@@ -105,5 +179,53 @@ mod tests {
         assert_eq!(tunnel.target().to_string(), "example.com:443");
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn relays_data_in_both_directions_until_close() {
+        let (tunnel_peer, tunnel_end) = tokio::io::duplex(8 * 1024);
+        let tunnel = Tunnel {
+            framed: Framed::new(tunnel_end, TunnelCodec::new()),
+            target: "example.com:80".parse().unwrap(),
+        };
+
+        let (local_end, app_end) = tokio::io::duplex(8 * 1024);
+
+        let server = tokio::spawn(async move {
+            let mut framed = Framed::new(tunnel_peer, TunnelCodec::new());
+            let mut received = Vec::new();
+            loop {
+                match framed.next().await.unwrap().unwrap() {
+                    Message::Data(payload) => {
+                        received.extend_from_slice(&payload);
+                        framed.send(Message::Data(payload)).await.unwrap();
+                    }
+                    Message::Close => {
+                        framed.send(Message::Close).await.unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            received
+        });
+
+        let app = tokio::spawn(async move {
+            let mut app_end = app_end;
+            app_end.write_all(b"ping").await.unwrap();
+            app_end.shutdown().await.unwrap();
+
+            let mut received = Vec::new();
+            app_end.read_to_end(&mut received).await.unwrap();
+            received
+        });
+
+        timeout(Duration::from_secs(5), tunnel.relay(local_end))
+            .await
+            .expect("relay timed out")
+            .unwrap();
+
+        assert_eq!(app.await.unwrap(), b"ping");
+        assert_eq!(server.await.unwrap(), b"ping");
     }
 }

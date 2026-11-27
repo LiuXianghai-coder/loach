@@ -22,10 +22,11 @@ loach/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs              # 客户端模块入口
-│       ├── main.rs             # 入口、日志初始化、配置加载
+│       ├── main.rs             # 入口、日志初始化、配置加载、启动流量拦截
 │       ├── config.rs           # 客户端配置解析与校验
 │       ├── interceptor/        # 流量拦截层
 │       │   ├── mod.rs
+│       │   ├── route.rs        # Linux TUN 路由安装/清理（含服务端地址防回环）
 │       │   ├── tun.rs          # (方案A) TUN 设备读写与用户态协议栈转换
 │       │   └── tproxy.rs       # (方案B) Linux 透明代理与 SO_ORIGINAL_DST 提取
 │       └── tunnel.rs           # 与 Server 建立连接、握手与隧道转发
@@ -71,13 +72,20 @@ cargo run -p loach-server -- config/server.toml
 cargo run -p loach-client -- config/client.toml
 ```
 
+> 客户端需要创建 TUN 虚拟网卡并修改系统路由，Linux 下请使用 root 运行
+> （`cargo build -p loach-client` 后 `sudo ./target/debug/loach-client config/client.toml`），
+> macOS / Windows 下请以管理员身份运行。Linux 会自动安装并清理 `route.cidrs` 对应的路由；
+> 其他平台目前需要手动配置路由（并确保服务端地址不经过 TUN，否则会形成流量回环）。
+
 # 当前进度
 - [x] Cargo workspace 与 `common` / `client` / `server` 基础结构
 - [x] 隧道协议帧、帧编解码与握手鉴权（HMAC-SHA256）
 - [x] 客户端 / 服务端配置解析与校验
 - [x] 服务端握手校验、连接目标主机与双向数据转发
-- [x] 客户端握手连接
-- [ ] 客户端 TUN 虚拟网卡拦截（`interceptor::tun`）
+- [x] 客户端握手连接与本地流双向转发
+- [x] 客户端 TUN 虚拟网卡拦截（`tun` + `netstack-smoltcp`）
+- [x] Linux 自动路由安装与退出清理（含服务端地址防回环）
+- [ ] macOS / Windows 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
 - [ ] TLS 传输加密与 yamux 多路复用
 - [ ] 握手 token 加入时间戳 / nonce 防重放

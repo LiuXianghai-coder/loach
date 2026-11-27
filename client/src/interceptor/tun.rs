@@ -1,16 +1,208 @@
 //! (方案 A) TUN 虚拟网卡拦截。
 //!
-//! TODO:
-//! 1. 使用 `tun` crate 创建并配置虚拟网卡（地址、MTU、路由）；
-//! 2. 使用 `smoltcp`（或 netstack-lwip）在用户态解析 IP/TCP 包，
-//!    从 SYN 包中提取真实目标地址并维护连接状态；
-//! 3. 将每条捕获到的连接交给 [`crate::tunnel::Tunnel`] 转发。
+//! 流程：
+//! 1. 使用 `tun` 创建并配置虚拟网卡；
+//! 2. 将网卡上的 IP 包送入 `netstack-smoltcp` 用户态协议栈，由它完成 TCP 握手；
+//! 3. 每建立一条 TCP 连接，就向服务端打开一条隧道并将连接双向转发。
 
-use anyhow::{Result, bail};
+use std::{net::IpAddr, sync::Arc};
 
-use crate::config::ClientConfig;
+use anyhow::{Context, Result, bail};
+use futures_util::{SinkExt, StreamExt};
+use loach_common::{crypto::Authenticator, protocol::TargetAddr};
+use netstack_smoltcp::{StackBuilder, TcpListener};
+use tokio::task::JoinSet;
+use tracing::{info, warn};
+use tun::AbstractDevice;
 
-/// 启动 TUN 流量拦截。
-pub async fn run(_config: &ClientConfig) -> Result<()> {
-    bail!("TUN 流量拦截尚未实现：需要基于 tun + smoltcp 完成虚拟网卡与用户态协议栈")
+use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
+use crate::{
+    config::{ClientConfig, parse_cidr},
+    tunnel::Tunnel,
+};
+
+/// 启动 TUN 流量拦截，直到进程被终止。
+pub async fn run(config: &ClientConfig) -> Result<()> {
+    let tun_configuration = build_configuration(config)?;
+    let device = tun::create_as_async(&tun_configuration).with_context(|| {
+        format!(
+            "failed to create TUN device `{}`（需要 root/管理员权限）",
+            config.tun.name
+        )
+    })?;
+    let device_name = device
+        .tun_name()
+        .unwrap_or_else(|_| config.tun.name.clone());
+    info!(device = %device_name, mtu = config.tun.mtu, "TUN 设备已创建");
+
+    let server_addrs = resolve_server(&config.server.address).await?;
+    let _routes = install_routes(config, &device_name, &server_addrs);
+
+    let framed = device.into_framed();
+    let (mut tun_sink, mut tun_stream) = framed.split();
+
+    let (stack, runner, _udp_socket, tcp_listener) = StackBuilder::default()
+        .enable_tcp(true)
+        .mtu(config.tun.mtu as usize)
+        .stack_buffer_size(2048)
+        .tcp_buffer_size(4096)
+        .build()
+        .context("failed to build userspace TCP/IP stack")?;
+    let tcp_listener = tcp_listener.context("userspace stack did not create a TCP listener")?;
+    if let Some(runner) = runner {
+        tokio::spawn(async move {
+            if let Err(error) = runner.await {
+                warn!(%error, "netstack runner exited");
+            }
+        });
+    }
+
+    let (mut stack_sink, mut stack_stream) = stack.split();
+
+    // TUN -> netstack
+    tokio::spawn(async move {
+        while let Some(packet) = tun_stream.next().await {
+            match packet {
+                Ok(packet) => {
+                    if let Err(error) = stack_sink.send(packet).await {
+                        warn!(%error, "failed to feed TUN packet to netstack");
+                        break;
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "failed to read packet from TUN");
+                    break;
+                }
+            }
+        }
+    });
+
+    // netstack -> TUN
+    tokio::spawn(async move {
+        while let Some(packet) = stack_stream.next().await {
+            match packet {
+                Ok(packet) => {
+                    if let Err(error) = tun_sink.send(packet).await {
+                        warn!(%error, "failed to write packet to TUN");
+                        break;
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "netstack packet error");
+                    break;
+                }
+            }
+        }
+    });
+
+    let authenticator = Arc::new(
+        Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?,
+    );
+
+    info!(server = %config.server.address, "流量拦截已启动");
+    accept_connections(tcp_listener, config.server.address.clone(), authenticator).await
+}
+
+fn build_configuration(config: &ClientConfig) -> Result<tun::Configuration> {
+    let (address, prefix) = parse_cidr(&config.tun.address)?;
+    let netmask = match address {
+        IpAddr::V4(_) => IpAddr::V4(ipv4_netmask(prefix)),
+        IpAddr::V6(_) => IpAddr::V6(ipv6_netmask(prefix)),
+    };
+
+    let mut configuration = tun::Configuration::default();
+    configuration
+        .tun_name(&config.tun.name)
+        .address(address)
+        .netmask(netmask)
+        .mtu(config.tun.mtu)
+        .up();
+    Ok(configuration)
+}
+
+async fn resolve_server(address: &str) -> Result<Vec<IpAddr>> {
+    let addrs: Vec<_> = tokio::net::lookup_host(address)
+        .await
+        .with_context(|| format!("failed to resolve server address `{address}`"))?
+        .collect();
+    if addrs.is_empty() {
+        bail!("server address `{address}` resolved to no IP addresses");
+    }
+
+    let mut ips: Vec<IpAddr> = addrs.into_iter().map(|addr| addr.ip()).collect();
+    ips.sort();
+    ips.dedup();
+    Ok(ips)
+}
+
+async fn accept_connections(
+    mut tcp_listener: TcpListener,
+    server_addr: String,
+    authenticator: Arc<Authenticator>,
+) -> Result<()> {
+    let mut connections = JoinSet::new();
+    while let Some((stream, local_addr, remote_addr)) = tcp_listener.next().await {
+        let target = TargetAddr::from(remote_addr);
+        info!(%local_addr, target = %target, "拦截到 TCP 连接");
+
+        let server_addr = server_addr.clone();
+        let authenticator = Arc::clone(&authenticator);
+        connections.spawn(async move {
+            match Tunnel::connect(&server_addr, target.clone(), &authenticator).await {
+                Ok(tunnel) => {
+                    if let Err(error) = tunnel.relay(stream).await {
+                        warn!(target = %target, %error, "隧道转发失败");
+                    }
+                }
+                Err(error) => {
+                    warn!(target = %target, %error, "建立隧道连接失败");
+                }
+            }
+        });
+
+        while connections.try_join_next().is_some() {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> ClientConfig {
+        ClientConfig::parse(
+            r#"
+[server]
+address = "127.0.0.1:8443"
+token = "secret"
+
+[tun]
+name = "loach0"
+mtu = 1500
+address = "10.88.0.1/24"
+
+[route]
+cidrs = ["0.0.0.0/0"]
+exclude = ["127.0.0.0/8"]
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn builds_tun_configuration() {
+        assert!(build_configuration(&sample_config()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn resolves_server_ip() {
+        let addresses = resolve_server("127.0.0.1:8443").await.unwrap();
+        assert_eq!(addresses, vec![IpAddr::from([127, 0, 0, 1])]);
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_server_resolution() {
+        // `invalid:99999` 不是可解析的地址，解析应当失败。
+        assert!(resolve_server("invalid:99999").await.is_err());
+    }
 }

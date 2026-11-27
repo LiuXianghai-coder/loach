@@ -14,6 +14,7 @@ use tokio::{
 };
 use tokio_util::codec::Framed;
 use tracing::{debug, info, warn};
+use tracing_subscriber::fmt::time::ChronoLocal;
 
 const DEFAULT_CONFIG_PATH: &str = "config/server.toml";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -161,7 +162,10 @@ fn config_path() -> PathBuf {
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_timer(ChronoLocal::rfc_3339())
+        .init();
 }
 
 async fn shutdown_signal() {

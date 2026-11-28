@@ -81,6 +81,11 @@ cargo run -p loach-client -- config/client.toml
 > 包括服务端自身的出站连接：服务端连接目标主机会再次被客户端 TUN 拦截，形成
 > 无限回环，表现为服务端不断接受连接、并发会话暴涨，最终报
 > `接受连接失败 error=Too many open files (os error 24)`。
+>
+> 客户端会自动为系统 DNS 服务器（`/etc/resolv.conf` 及 systemd-resolved 的上游
+> 服务器）添加绕过 TUN 的路由：当前用户态协议栈只代理 TCP，UDP DNS 查询若进入
+> TUN 会被直接丢弃，导致域名解析要等完超时重试（表现为 `ping 域名`、浏览器启动
+> 特别慢）。也可以用 `route.exclude` 手动指定其他需要直连的网段。
 
 # 日志排查
 默认只输出 `info` 级别日志。时间戳使用系统本地时区（RFC 3339，含时区偏移）。

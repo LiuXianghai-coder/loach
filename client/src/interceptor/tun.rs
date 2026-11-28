@@ -21,6 +21,18 @@ use crate::{
     tunnel::Tunnel,
 };
 
+/// TCP 在 IP 头中的协议号。
+const TCP_PROTOCOL: u8 = 6;
+
+/// 读取 IPv4/IPv6 包头中的上层协议号。
+fn ip_protocol(packet: &[u8]) -> Option<u8> {
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) => packet.get(9).copied(),
+        Some(6) => packet.get(6).copied(),
+        _ => None,
+    }
+}
+
 /// 启动 TUN 流量拦截，直到进程被终止。
 pub async fn run(config: &ClientConfig) -> Result<()> {
     let tun_configuration = build_configuration(config)?;
@@ -63,6 +75,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     // TUN -> netstack
     tokio::spawn(async move {
         let mut packets = 0u64;
+        let mut dropped_non_tcp = 0u64;
         while let Some(packet) = tun_stream.next().await {
             match packet {
                 Ok(packet) => {
@@ -73,6 +86,19 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                     }
                     if packets % 1024 == 0 {
                         debug!(packets, "TUN -> netstack 包计数");
+                    }
+                    let protocol = ip_protocol(&packet);
+                    if protocol != Some(TCP_PROTOCOL) {
+                        dropped_non_tcp += 1;
+                        if dropped_non_tcp == 1 {
+                            debug!(
+                                ?protocol,
+                                len = packet.len(),
+                                "TUN 目前只代理 TCP，UDP/ICMP 等协议的包会被丢弃"
+                            );
+                        } else if dropped_non_tcp % 1024 == 0 {
+                            debug!(dropped_non_tcp, "非 TCP 包持续被丢弃");
+                        }
                     }
                     if let Err(error) = stack_sink.send(packet).await {
                         warn!(%error, "failed to feed TUN packet to netstack");
@@ -215,6 +241,22 @@ exclude = ["127.0.0.0/8"]
     #[test]
     fn builds_tun_configuration() {
         assert!(build_configuration(&sample_config()).is_ok());
+    }
+
+    #[test]
+    fn reads_ip_protocol_from_packets() {
+        let mut ipv4 = [0u8; 20];
+        ipv4[0] = 0x45;
+        ipv4[9] = TCP_PROTOCOL;
+        assert_eq!(ip_protocol(&ipv4), Some(TCP_PROTOCOL));
+
+        let mut ipv6 = [0u8; 40];
+        ipv6[0] = 0x60;
+        ipv6[6] = 17;
+        assert_eq!(ip_protocol(&ipv6), Some(17));
+
+        assert_eq!(ip_protocol(&[]), None);
+        assert_eq!(ip_protocol(&[0x45]), None);
     }
 
     #[tokio::test]

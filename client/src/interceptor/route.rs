@@ -129,7 +129,12 @@ fn install_linux(config: &ClientConfig, device_name: &str, server_addrs: &[IpAdd
     for addr in covered_server_addrs {
         match current_route(addr) {
             Ok(route) if route.is_local() => {
-                debug!(%addr, "服务端地址是本机地址，无需添加排除路由");
+                warn!(
+                    %addr,
+                    "服务端与本机在同一台机器上：服务端自身的出站连接也会经过 TUN \
+                     路由，访问外部目标时会形成流量回环（服务端不断接受连接，最终报 \
+                     `Too many open files`）。建议将服务端部署在其他主机上"
+                );
             }
             Ok(route) => {
                 if let Err(error) = guard.add_host_exception(addr, &route) {

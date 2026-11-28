@@ -76,6 +76,11 @@ cargo run -p loach-client -- config/client.toml
 > （`cargo build -p loach-client` 后 `sudo ./target/debug/loach-client config/client.toml`），
 > macOS / Windows 下请以管理员身份运行。Linux 会自动安装并清理 `route.cidrs` 对应的路由；
 > 其他平台目前需要手动配置路由（并确保服务端地址不经过 TUN，否则会形成流量回环）。
+>
+> **客户端与服务端不要运行在同一台主机上。** TUN 默认路由会影响本机所有进程，
+> 包括服务端自身的出站连接：服务端连接目标主机会再次被客户端 TUN 拦截，形成
+> 无限回环，表现为服务端不断接受连接、并发会话暴涨，最终报
+> `接受连接失败 error=Too many open files (os error 24)`。
 
 # 日志排查
 默认只输出 `info` 级别日志。时间戳使用系统本地时区（RFC 3339，含时区偏移）。

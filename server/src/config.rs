@@ -7,6 +7,12 @@ use serde::Deserialize;
 
 const DEFAULT_CONNECT_SECS: u64 = 10;
 const DEFAULT_IDLE_SECS: u64 = 300;
+/// 默认最大并发会话数。
+///
+/// 每个会话会占用「隧道连接 + 目标连接」两个文件描述符，该上限用于
+/// 把服务端的 fd 用量控制在常见 `ulimit -n`（1024）之下，避免
+/// `accept` 因 `EMFILE` 失败。
+const DEFAULT_MAX_SESSIONS: usize = 256;
 
 /// 服务端完整配置。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -25,6 +31,12 @@ pub struct ServerSection {
     pub listen: String,
     /// 与客户端共享的密钥。
     pub token: String,
+    /// 允许同时存在的最大会话数。
+    ///
+    /// 达到上限后服务端会暂停接受新连接，等已有会话结束后再继续，
+    /// 从而避免文件描述符耗尽（`Too many open files`）。
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
 }
 
 /// 超时配置（秒）。
@@ -73,6 +85,9 @@ impl ServerConfig {
         if self.server.token.trim().is_empty() {
             bail!("server.token must not be empty");
         }
+        if self.server.max_sessions == 0 {
+            bail!("server.max_sessions must be greater than 0");
+        }
         if self.timeout.connect_secs == 0 {
             bail!("timeout.connect_secs must be greater than 0");
         }
@@ -89,6 +104,10 @@ fn default_connect_secs() -> u64 {
 
 fn default_idle_secs() -> u64 {
     DEFAULT_IDLE_SECS
+}
+
+fn default_max_sessions() -> usize {
+    DEFAULT_MAX_SESSIONS
 }
 
 #[cfg(test)]
@@ -110,8 +129,29 @@ idle_secs = 120
         let config = ServerConfig::parse(SAMPLE).unwrap();
         assert_eq!(config.server.listen, "0.0.0.0:8443");
         assert_eq!(config.server.token, "secret");
+        assert_eq!(config.server.max_sessions, DEFAULT_MAX_SESSIONS);
         assert_eq!(config.timeout.connect_secs, 5);
         assert_eq!(config.timeout.idle_secs, 120);
+    }
+
+    #[test]
+    fn parses_custom_max_sessions() {
+        let text = SAMPLE.replace(
+            r#"token = "secret""#,
+            "token = \"secret\"\nmax_sessions = 64",
+        );
+        let config = ServerConfig::parse(&text).unwrap();
+        assert_eq!(config.server.max_sessions, 64);
+    }
+
+    #[test]
+    fn rejects_zero_max_sessions() {
+        let text = SAMPLE.replace(
+            r#"token = "secret""#,
+            "token = \"secret\"\nmax_sessions = 0",
+        );
+        let error = ServerConfig::parse(&text).unwrap_err();
+        assert!(error.to_string().contains("server.max_sessions"));
     }
 
     #[test]

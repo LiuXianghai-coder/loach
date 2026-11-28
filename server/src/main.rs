@@ -1,6 +1,6 @@
 //! Loach 服务端入口：监听端口、处理会话并支持优雅停机。
 
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{env, future::Future, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -18,6 +18,8 @@ use tracing_subscriber::fmt::time::ChronoLocal;
 
 const DEFAULT_CONFIG_PATH: &str = "config/server.toml";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// `accept` 失败后的退避时间，避免在资源耗尽时忙循环刷日志。
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -41,19 +43,62 @@ async fn run(config: ServerConfig) -> Result<()> {
     let authenticator = Arc::new(
         Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?,
     );
-    let connect_timeout = Duration::from_secs(config.timeout.connect_secs);
-    let idle_timeout = Duration::from_secs(config.timeout.idle_secs);
 
-    let shutdown = shutdown_signal();
+    serve(
+        listener,
+        authenticator,
+        Duration::from_secs(config.timeout.connect_secs),
+        Duration::from_secs(config.timeout.idle_secs),
+        config.server.max_sessions,
+        shutdown_signal(),
+    )
+    .await
+}
+
+/// 接受连接并处理会话，直到 `shutdown` 完成。
+///
+/// 并发会话数达到 `max_sessions` 时暂停 `accept`，等已有会话释放槽位后
+/// 再继续。每个会话占用「隧道连接 + 目标连接」两个文件描述符，限制并发
+/// 可以把 fd 用量控制在进程限制以内，避免 `accept` 报 `Too many open files`。
+async fn serve<S>(
+    listener: TcpListener,
+    authenticator: Arc<Authenticator>,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    max_sessions: usize,
+    shutdown: S,
+) -> Result<()>
+where
+    S: Future<Output = ()>,
+{
+    let local_addr = listener
+        .local_addr()
+        .context("failed to read listen address")?;
     tokio::pin!(shutdown);
     let mut sessions = JoinSet::new();
 
-    info!(listen = %config.server.listen, "开始监听连接");
-    loop {
+    info!(listen = %local_addr, max_sessions, "开始监听连接");
+    'accept: loop {
+        // 达到并发上限时不再 accept，形成背压。
+        if sessions.len() >= max_sessions {
+            tokio::select! {
+                _ = &mut shutdown => {
+                    info!("收到停机信号");
+                    break 'accept;
+                }
+                joined = sessions.join_next() => {
+                    if let Some(Err(error)) = joined {
+                        warn!(%error, "会话任务异常退出");
+                    }
+                }
+            }
+            continue;
+        }
+
         tokio::select! {
             _ = &mut shutdown => {
                 info!("收到停机信号");
-                break;
+                break 'accept;
             }
             accepted = listener.accept() => {
                 match accepted {
@@ -74,11 +119,22 @@ async fn run(config: ServerConfig) -> Result<()> {
                             }
                         });
                     }
-                    Err(error) => warn!(%error, "接受连接失败"),
+                    Err(error) => {
+                        // accept 失败不会新增文件描述符；退避一小段时间，
+                        // 避免 fd 耗尽时忙循环空耗 CPU 并刷爆日志。
+                        warn!(%error, "接受连接失败，稍后重试");
+                        tokio::select! {
+                            _ = &mut shutdown => {
+                                info!("收到停机信号");
+                                break 'accept;
+                            }
+                            _ = tokio::time::sleep(ACCEPT_RETRY_DELAY) => {}
+                        }
+                    }
                 }
             }
-            Some(result) = sessions.join_next(), if !sessions.is_empty() => {
-                if let Err(error) = result {
+            joined = sessions.join_next(), if !sessions.is_empty() => {
+                if let Some(Err(error)) = joined {
                     warn!(%error, "会话任务异常退出");
                 }
             }
@@ -184,5 +240,80 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::{Bytes, BytesMut};
+    use futures_util::SinkExt;
+    use loach_common::protocol::{Handshake, TargetAddr};
+
+    async fn open_tunnel(
+        server_addr: SocketAddr,
+        target: TargetAddr,
+        authenticator: &Authenticator,
+    ) -> Framed<TcpStream, TunnelCodec> {
+        let stream = TcpStream::connect(server_addr).await.unwrap();
+        let mut framed = Framed::new(stream, TunnelCodec::new());
+
+        let mut signed = BytesMut::new();
+        target.encode(&mut signed).unwrap();
+        let token = authenticator.sign(&signed);
+        framed
+            .send(Message::Handshake(Handshake::new(
+                target,
+                Bytes::copy_from_slice(&token),
+            )))
+            .await
+            .unwrap();
+        framed
+    }
+
+    #[tokio::test]
+    async fn pauses_accepting_when_session_limit_is_reached() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let authenticator = Arc::new(Authenticator::new("secret").unwrap());
+
+        let server = tokio::spawn(serve(
+            listener,
+            Arc::clone(&authenticator),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            1,
+            std::future::pending::<()>(),
+        ));
+
+        let target = TargetAddr::from(upstream_addr);
+        let first = open_tunnel(server_addr, target.clone(), &authenticator).await;
+        let (first_upstream, _) = timeout(Duration::from_secs(2), upstream.accept())
+            .await
+            .expect("first session should connect to the upstream")
+            .unwrap();
+
+        // 上限已满：第二条隧道不应被处理，也不应该连接上游。
+        let second = open_tunnel(server_addr, target, &authenticator).await;
+        assert!(
+            timeout(Duration::from_millis(200), upstream.accept())
+                .await
+                .is_err(),
+            "server accepted more sessions than max_sessions allows"
+        );
+
+        // 结束第一条会话后，服务端应继续处理排队的连接。
+        drop(first);
+        drop(first_upstream);
+        let (_second_upstream, _) = timeout(Duration::from_secs(2), upstream.accept())
+            .await
+            .expect("queued session should be accepted once a slot frees")
+            .unwrap();
+
+        drop(second);
+        server.abort();
+        let _ = server.await;
     }
 }

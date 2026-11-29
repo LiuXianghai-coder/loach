@@ -93,6 +93,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     // TUN -> netstack；DNS/ICMP Echo 请求改走隧道，由服务端代为处理。
     let intercept_dns = config.dns.mode == DnsMode::Server;
+    if config.dns.filter_aaaa && !intercept_dns {
+        warn!("dns.filter_aaaa 仅在 dns.mode = \"server\" 时生效");
+    }
+    let filter_aaaa = config.dns.filter_aaaa;
     let forward_server_addrs = Arc::clone(&server_addrs);
     let forward_authenticator = Arc::clone(&authenticator);
     let forward_tun_tx = tun_tx.clone();
@@ -129,6 +133,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                                     &authenticator,
                                     &tun_tx,
                                     tun_mtu,
+                                    filter_aaaa,
                                 )
                                 .await
                                 {

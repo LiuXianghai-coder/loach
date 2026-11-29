@@ -100,15 +100,44 @@ cargo run -p loach-client -- config/client.toml
 ```toml
 [dns]
 mode = "server"
+# 可选：过滤 AAAA 查询，让双栈应用回退到 IPv4（当前拦截层只支持 IPv4）
+filter_aaaa = true
 ```
 
 开启后，客户端会拦截发往 DNS 服务器的 UDP 查询，经隧道交给服务端；服务端使用
 自己的上游 DNS 解析并把原始响应返回，应用无感知。服务端的上游可通过
 `config/server.toml` 的 `[dns] upstream` 指定，缺省读取系统 `/etc/resolv.conf`。
 
+`filter_aaaa = true` 时，客户端对 AAAA 查询不再请求服务端，而是直接返回
+`NOERROR`/无记录的应答；`getaddrinfo`、`ping`、浏览器等会自然使用 A 记录。
+该选项仅在 `mode = "server"` 时生效，且只过滤 QTYPE=AAAA 的查询。
+
 > 注意：目前只转发 UDP:53；DNS over TCP（大响应回退）仍按普通 TCP 连接代理到
 > 原 DNS 服务器。服务端解析模式下，客户端自身连接服务端使用启动时缓存的地址，
 > 不再重新解析 DNS。
+
+## IPv6 支持现状与后续计划
+当前拦截层默认只处理 IPv4：
+
+- `route.cidrs` 默认是 `0.0.0.0/0`，只会安装 IPv4 的 TUN 路由；
+- TUN 设备只按 `tun.address` 配置一个地址（示例为 IPv4），没有 IPv6 地址和
+  `::/0` 路由；
+- 因此双栈主机上 `getaddrinfo` 按 RFC 6724 会把 AAAA 排在前面，`ping 域名`
+  可能选中 IPv6 地址并绕过隧道，表现为「解析正常但没有被代理」。
+
+在 IPv6 全链路打通之前，建议在服务端解析模式下开启 `filter_aaaa = true`，或
+单次使用 `ping -4` / `curl -4` 验证 IPv4 代理路径。
+
+后续完整支持 IPv6 需要：
+
+1. 客户端 TUN 支持配置 IPv6 地址（现有配置只有一个 `tun.address`，需要扩展为
+   双地址或新增 `tun.ipv6_address`）；
+2. `route.cidrs` 增加 `::/0`，安装 IPv6 TUN 路由，并为服务端 IPv6 地址添加排除
+   路由以避免回环；
+3. 服务端具备 IPv6 出口（TCP 连接与 ICMP 探测都依赖系统的 IPv6 连通性）；
+4. 验证 netstack 的 IPv6 TCP 链路（协议与 ICMP/DNS 报文层已经支持 IPv6）。
+
+完成上述工作后再关闭 `filter_aaaa`，即可让 IPv6 流量也走代理。
 
 # ICMP（ping）支持
 客户端会拦截发往 TUN 的 ICMP Echo Request，通过隧道交给服务端，由服务端向真实目标发送 ICMP 请求并回传结果，因此 `ping` 反映的是「经代理链路」的真实可达性与 RTT。
@@ -160,6 +189,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] 客户端 TUN 虚拟网卡拦截（`tun` + `netstack-smoltcp`）
 - [x] ICMP Echo 拦截（`ping` 经服务端真实探测目标）
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
+- [x] 服务端 DNS 模式下的 AAAA 过滤（临时规避 IPv6 未代理，便于后续扩展）
 - [x] Linux 自动路由安装与退出清理（含服务端地址防回环）
 - [ ] macOS / Windows 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）

@@ -25,3 +25,6 @@ exclude = ["127.0.0.0/8"]
 #   client = 客户端本地解析（默认，DNS 查询直接走物理网络）
 #   server = 客户端拦截 DNS 查询，经隧道交给服务端解析
 mode = "client"
+# 仅 mode = "server" 时生效：对 AAAA 查询直接返回空应答（NOERROR/无记录），
+# 让双栈应用回退到 IPv4。当前拦截层只支持 IPv4，建议在 IPv6 生效前开启。
+# filter_aaaa = true

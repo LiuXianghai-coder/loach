@@ -42,6 +42,13 @@ pub struct DnsConfig {
     /// 解析位置：`client`（本地）或 `server`（服务端）。
     #[serde(default)]
     pub mode: DnsMode,
+    /// 是否过滤 AAAA 查询，仅 `mode = "server"` 时生效。
+    ///
+    /// 当前拦截层只安装 IPv4 路由，服务端 DNS 返回的 IPv6 地址无法被代理。
+    /// 开启后客户端对 AAAA 查询直接返回空应答（NOERROR/无记录），双栈应用
+    /// 会自然回退到 IPv4。
+    #[serde(default)]
+    pub filter_aaaa: bool,
 }
 
 /// 服务端连接配置。
@@ -166,6 +173,7 @@ exclude = ["127.0.0.0/8"]
 
 [dns]
 mode = "client"
+filter_aaaa = false
 "#;
 
     #[test]
@@ -179,6 +187,16 @@ mode = "client"
         assert_eq!(config.route.cidrs, ["0.0.0.0/0"]);
         assert_eq!(config.route.exclude, ["127.0.0.0/8"]);
         assert_eq!(config.dns.mode, DnsMode::Client);
+        assert!(!config.dns.filter_aaaa);
+    }
+
+    #[test]
+    fn parses_dns_options() {
+        let text = SAMPLE.replace(r#"mode = "client""#, r#"mode = "server""#);
+        let text = text.replace("filter_aaaa = false", "filter_aaaa = true");
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(config.dns.mode, DnsMode::Server);
+        assert!(config.dns.filter_aaaa);
     }
 
     #[test]

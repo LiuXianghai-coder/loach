@@ -131,6 +131,72 @@ fn parse_udp(udp: &[u8]) -> Option<(u16, u16, &[u8])> {
     Some((source_port, destination_port, payload))
 }
 
+/// AAAA 记录的 QTYPE。
+const DNS_TYPE_AAAA: u16 = 28;
+
+/// 判断是否为需要过滤的 AAAA 查询；返回封装好的空 NOERROR 应答。
+///
+/// 当前代理只拦截 IPv4，服务端 DNS 返回的 AAAA 无法被代理。开启过滤后
+/// 直接返回「无记录」应答，双栈应用会自然回退到 IPv4。
+pub fn filtered_aaaa_packet(query: &DnsQuery) -> Option<Vec<u8>> {
+    if question_type(&query.payload) != Some(DNS_TYPE_AAAA) {
+        return None;
+    }
+    let response = empty_response(query)?;
+    build_response(query, &response)
+}
+
+/// 问题区结束位置（QTYPE + QCLASS 之后）。
+fn question_end(payload: &[u8]) -> Option<usize> {
+    if payload.len() < DNS_HEADER_LEN {
+        return None;
+    }
+    // 只处理单问题查询。
+    if u16::from_be_bytes([payload[4], payload[5]]) != 1 {
+        return None;
+    }
+
+    let mut index = DNS_HEADER_LEN;
+    loop {
+        let length = usize::from(*payload.get(index)?);
+        if length == 0 {
+            index += 1;
+            break;
+        }
+        // 问题名不应使用压缩指针。
+        if length & 0xc0 != 0 {
+            return None;
+        }
+        index += 1 + length;
+    }
+
+    let end = index.checked_add(4)?; // QTYPE + QCLASS
+    (end <= payload.len()).then_some(end)
+}
+
+fn question_type(payload: &[u8]) -> Option<u16> {
+    let end = question_end(payload)?;
+    Some(u16::from_be_bytes([payload[end - 4], payload[end - 3]]))
+}
+
+/// 构造「QR=1、RA=1、无记录」的 DNS 应答，保留原始 ID 与问题区。
+fn empty_response(query: &DnsQuery) -> Option<Vec<u8>> {
+    let payload = &query.payload;
+    let end = question_end(payload)?;
+    let query_flags = u16::from_be_bytes([payload[2], payload[3]]);
+    let flags = 0x8000 | 0x0080 | (query_flags & 0x0100); // QR | RA | 保留 RD
+
+    let mut response = Vec::with_capacity(end);
+    response.extend_from_slice(&payload[0..2]); // ID
+    response.extend_from_slice(&flags.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    response.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    response.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    response.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    response.extend_from_slice(&payload[DNS_HEADER_LEN..end]);
+    Some(response)
+}
+
 /// 把服务端返回的 DNS 响应封装成写回 TUN 的 UDP/IP 包。
 pub fn build_response(query: &DnsQuery, response: &[u8]) -> Option<Vec<u8>> {
     if response.len() < DNS_HEADER_LEN {
@@ -241,7 +307,26 @@ pub async fn forward(
     authenticator: &Authenticator,
     tun_tx: &UnboundedSender<Vec<u8>>,
     mtu: usize,
+    filter_aaaa: bool,
 ) -> Result<()> {
+    if filter_aaaa {
+        if let Some(packet) = filtered_aaaa_packet(&query) {
+            if packet.len() <= mtu {
+                tun_tx
+                    .send(packet)
+                    .context("failed to queue dns response")?;
+                debug!(server = %query.destination, "已过滤 AAAA 查询，返回空应答");
+                return Ok(());
+            }
+            debug!(
+                server = %query.destination,
+                len = packet.len(),
+                mtu,
+                "AAAA 空应答超过 TUN MTU，改为请求服务端"
+            );
+        }
+    }
+
     debug!(
         server = %query.destination,
         port = query.destination_port,
@@ -288,12 +373,28 @@ pub async fn forward(
 mod tests {
     use super::*;
 
-    fn dns_payload() -> Vec<u8> {
+    fn dns_payload_for(qtype: u16) -> Vec<u8> {
         // 最小 DNS 查询头：ID=0x1234, flags=0x0100, QDCOUNT=1
         let mut payload = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
         payload.extend_from_slice(b"\x05loach\x04test\x00");
-        payload.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+        payload.extend_from_slice(&qtype.to_be_bytes());
+        payload.extend_from_slice(&[0x00, 0x01]); // QCLASS=IN
         payload
+    }
+
+    fn dns_payload() -> Vec<u8> {
+        dns_payload_for(1)
+    }
+
+    fn query_with_type(qtype: u16) -> DnsQuery {
+        DnsQuery {
+            source: "10.88.0.1".parse().unwrap(),
+            destination: "8.8.8.8".parse().unwrap(),
+            source_port: 40000,
+            destination_port: DNS_PORT,
+            payload: Bytes::from(dns_payload_for(qtype)),
+            ipv4: true,
+        }
     }
 
     fn ipv4_query_packet() -> Vec<u8> {
@@ -432,5 +533,43 @@ mod tests {
         let query = parse_query(&ipv4_query_packet()).unwrap();
         assert!(build_response(&query, &[]).is_none());
         assert!(build_response(&query, &[0u8; 11]).is_none());
+    }
+
+    #[test]
+    fn filters_only_aaaa_queries() {
+        assert!(filtered_aaaa_packet(&query_with_type(DNS_TYPE_AAAA)).is_some());
+        assert!(filtered_aaaa_packet(&query_with_type(1)).is_none());
+    }
+
+    #[test]
+    fn builds_empty_aaaa_response() {
+        let query = query_with_type(DNS_TYPE_AAAA);
+        let packet = filtered_aaaa_packet(&query).unwrap();
+
+        assert_eq!(packet[9], UDP_PROTOCOL);
+        let udp_len = usize::from(u16::from_be_bytes([packet[24], packet[25]]));
+        let dns = &packet[28..20 + udp_len];
+
+        assert_eq!(&dns[0..2], &[0x12, 0x34], "transaction id preserved");
+        let flags = u16::from_be_bytes([dns[2], dns[3]]);
+        assert_eq!(flags & 0x8000, 0x8000, "QR");
+        assert_eq!(flags & 0x0080, 0x0080, "RA");
+        assert_eq!(flags & 0x000f, 0, "NOERROR");
+        assert_eq!(u16::from_be_bytes([dns[4], dns[5]]), 1, "QDCOUNT");
+        assert_eq!(u16::from_be_bytes([dns[6], dns[7]]), 0, "ANCOUNT");
+        assert_eq!(u16::from_be_bytes([dns[10], dns[11]]), 0, "ARCOUNT");
+        assert_eq!(
+            &dns[DNS_HEADER_LEN..],
+            &query.payload[DNS_HEADER_LEN..],
+            "question section preserved"
+        );
+
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&packet[12..20]);
+        pseudo.push(0);
+        pseudo.push(UDP_PROTOCOL);
+        pseudo.extend_from_slice(&packet[24..26]);
+        pseudo.extend_from_slice(&packet[20..20 + udp_len]);
+        assert_eq!(ones_complement_sum(&pseudo), 0, "UDP checksum");
     }
 }

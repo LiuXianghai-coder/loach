@@ -1,20 +1,42 @@
 //! Loach 客户端入口：初始化日志、加载配置并启动 TUN 流量拦截。
 
-use std::{env, path::PathBuf};
+use std::{env, path::PathBuf, process};
 
 use anyhow::Result;
 use loach_client::{config::ClientConfig, interceptor};
+use loach_common::cli::{CliError, ColorChoice, Options};
 use tokio::signal;
 use tracing::info;
 use tracing_subscriber::fmt::time::ChronoLocal;
 
 const DEFAULT_CONFIG_PATH: &str = "config/client.toml";
+const USAGE: &str = "\
+用法: loach-client [选项] [配置文件]
+
+选项:
+  --color=<when>  日志颜色输出: auto（默认，终端下着色）、always、never
+      --no-color  等价于 --color=never
+  -h, --help      显示本帮助
+";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_tracing();
+    let options = match Options::parse_from(env::args_os()) {
+        Ok(options) => options,
+        Err(CliError::Help) => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("错误: {error}\n\n{USAGE}");
+            process::exit(2);
+        }
+    };
+    init_tracing(options.color);
 
-    let path = config_path();
+    let path = options
+        .config_path
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
     let config = ClientConfig::load(&path)?;
     info!(
         config = %path.display(),
@@ -31,19 +53,13 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn config_path() -> PathBuf {
-    env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
-}
-
-fn init_tracing() {
+fn init_tracing(color: ColorChoice) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_timer(ChronoLocal::rfc_3339())
+        .with_ansi(color.ansi())
         .init();
 }
 

@@ -1,10 +1,17 @@
 //! Loach 服务端入口：监听端口、处理会话并支持优雅停机。
 
-use std::{env, future::Future, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env, future::Future, net::SocketAddr, path::PathBuf, process, sync::Arc, time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use loach_common::{codec::TunnelCodec, crypto::Authenticator, protocol::Message};
+use loach_common::{
+    cli::{CliError, ColorChoice, Options},
+    codec::TunnelCodec,
+    crypto::Authenticator,
+    protocol::Message,
+};
 use loach_server::{config::ServerConfig, relay, session};
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -20,12 +27,33 @@ const DEFAULT_CONFIG_PATH: &str = "config/server.toml";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// `accept` 失败后的退避时间，避免在资源耗尽时忙循环刷日志。
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const USAGE: &str = "\
+用法: loach-server [选项] [配置文件]
+
+选项:
+  --color=<when>  日志颜色输出: auto（默认，终端下着色）、always、never
+      --no-color  等价于 --color=never
+  -h, --help      显示本帮助
+";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_tracing();
+    let options = match Options::parse_from(env::args_os()) {
+        Ok(options) => options,
+        Err(CliError::Help) => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        Err(error) => {
+            eprintln!("错误: {error}\n\n{USAGE}");
+            process::exit(2);
+        }
+    };
+    init_tracing(options.color);
 
-    let path = config_path();
+    let path = options
+        .config_path
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
     let config = ServerConfig::load(&path)?;
     info!(
         config = %path.display(),
@@ -208,19 +236,13 @@ async fn handle_connection(
     Ok(())
 }
 
-fn config_path() -> PathBuf {
-    env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
-}
-
-fn init_tracing() {
+fn init_tracing(color: ColorChoice) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_timer(ChronoLocal::rfc_3339())
+        .with_ansi(color.ansi())
         .init();
 }
 

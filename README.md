@@ -103,6 +103,23 @@ RUST_LOG=loach_server=debug ./target/debug/loach-server config/server.toml
 RUST_LOG=loach_client=trace,loach_server=trace ./target/debug/loach-client config/client.toml
 ```
 
+日志颜色默认按输出目标自动判断（终端下着色、重定向到文件时不着色），
+也可以用 `--color` 显式控制，或使用标准的 `NO_COLOR` 环境变量：
+
+```bash
+# 关闭颜色（适合写入文件或日志采集）
+./target/debug/loach-client --color=never config/client.toml
+./target/debug/loach-server --no-color config/server.toml
+
+# 强制着色（例如通过管道交给支持 ANSI 的工具）
+./target/debug/loach-server --color=always config/server.toml
+
+# 等价的环境变量方式
+NO_COLOR=1 ./target/debug/loach-client config/client.toml
+```
+
+`--color`、`--no-color` 与配置文件路径的先后顺序可以任意排列。
+
 # 当前进度
 - [x] Cargo workspace 与 `common` / `client` / `server` 基础结构
 - [x] 隧道协议帧、帧编解码与握手鉴权（HMAC-SHA256）

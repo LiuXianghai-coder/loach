@@ -143,6 +143,7 @@ where
                             )
                             .await
                             {
+                                let error = loach_common::error::format_chain(error.chain());
                                 warn!(%peer, %error, "会话异常结束");
                             }
                         });
@@ -230,10 +231,13 @@ async fn handle_connection(
         Ok(stats) => stats,
         Err(error) if loach_common::error::is_connection_closed(error.chain()) => {
             // 客户端取消请求、目标主机提前关闭等都属正常结束，不算会话异常。
+            let error = loach_common::error::format_chain(error.chain());
             debug!(%peer, target = %handshake.target, %error, "会话因对端断开而结束");
             return Ok(());
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            return Err(error.context(format!("relay failed for {peer} -> {}", handshake.target)));
+        }
     };
     debug!(
         %peer,

@@ -40,6 +40,28 @@ fn is_io_disconnect(error: &std::io::Error) -> bool {
     )
 }
 
+/// 把错误链展开成一行，便于在单行日志里看到具体原因。
+///
+/// 例如：
+/// `failed to establish session for 1.2.3.4:5678: failed to connect to
+/// example.com:443: Connection refused (os error 111)`。
+///
+/// `anyhow::Error` 的 `Display` 只输出最外层的 context，真正的原因藏在
+/// `source()` 链中，直接 `%error` 会丢掉关键信息，因此日志里应使用本函数。
+pub fn format_chain<'a, I>(chain: I) -> String
+where
+    I: IntoIterator<Item = &'a (dyn StdError + 'static)>,
+{
+    let mut messages: Vec<String> = Vec::new();
+    for error in chain {
+        let message = error.to_string();
+        if !message.is_empty() && messages.last() != Some(&message) {
+            messages.push(message);
+        }
+    }
+    messages.join(": ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -65,5 +87,27 @@ mod tests {
         assert!(!check(&CodecError::Io(std::io::Error::from(
             ErrorKind::TimedOut
         ))));
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("failed to connect")]
+    struct Outer(#[source] std::io::Error);
+
+    #[test]
+    fn formats_full_error_chain() {
+        let outer = Outer(std::io::Error::new(ErrorKind::ConnectionRefused, "refused"));
+
+        let mut chain: Vec<&(dyn StdError + 'static)> = Vec::new();
+        let mut current: Option<&(dyn StdError + 'static)> = Some(&outer);
+        while let Some(error) = current {
+            chain.push(error);
+            current = error.source();
+        }
+
+        assert_eq!(format_chain(chain), "failed to connect: refused");
+        assert_eq!(
+            format_chain(std::iter::empty::<&(dyn StdError + 'static)>()),
+            ""
+        );
     }
 }

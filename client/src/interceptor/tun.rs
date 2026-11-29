@@ -200,7 +200,9 @@ async fn accept_connections(
                 Ok(tunnel) => {
                     debug!(%local_addr, target = %target, "隧道已建立，开始双向转发");
                     if let Err(error) = tunnel.relay(stream).await {
-                        if loach_common::error::is_connection_closed(error.chain()) {
+                        let closed = loach_common::error::is_connection_closed(error.chain());
+                        let error = loach_common::error::format_chain(error.chain());
+                        if closed {
                             // 本地应用取消连接、对端提前关闭等属于正常结束。
                             debug!(
                                 %local_addr,
@@ -214,6 +216,7 @@ async fn accept_connections(
                     }
                 }
                 Err(error) => {
+                    let error = loach_common::error::format_chain(error.chain());
                     warn!(%local_addr, target = %target, %error, "建立隧道连接失败");
                 }
             }

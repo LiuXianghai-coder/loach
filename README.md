@@ -82,6 +82,11 @@ cargo run -p loach-client -- config/client.toml
 > macOS / Windows 下请以管理员身份运行。Linux 会自动安装并清理 `route.cidrs` 对应的路由；
 > 其他平台目前需要手动配置路由（并确保服务端地址不经过 TUN，否则会形成流量回环）。
 >
+> Linux 下客户端安装的路由带有专用协议号（`proto 66`），启动时会先按协议号清理
+> 上一次异常退出（例如 `kill -9`、崩溃）残留的路由，再以幂等方式安装本次需要的
+> 路由：已存在且目标一致的路由直接复用，目标不一致时使用 `replace` 覆盖。因此
+> 异常退出后重新启动不会再因 `RTNETLINK answers: File exists` 中断自动路由。
+>
 > **客户端与服务端不要运行在同一台主机上。** TUN 默认路由会影响本机所有进程，
 > 包括服务端自身的出站连接：服务端连接目标主机会再次被客户端 TUN 拦截，形成
 > 无限回环，表现为服务端不断接受连接、并发会话暴涨，最终报
@@ -190,7 +195,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] ICMP Echo 拦截（`ping` 经服务端真实探测目标）
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
 - [x] 服务端 DNS 模式下的 AAAA 过滤（临时规避 IPv6 未代理，便于后续扩展）
-- [x] Linux 自动路由安装与退出清理（含服务端地址防回环）
+- [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
 - [ ] macOS / Windows 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
 - [ ] TLS 传输加密与 yamux 多路复用

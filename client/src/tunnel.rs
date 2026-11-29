@@ -1,6 +1,8 @@
 //! 与 Server 建立隧道连接、完成握手，并在本地流与隧道之间双向转发。
 
-use anyhow::{Context, Result, bail};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use loach_common::{
@@ -11,11 +13,14 @@ use loach_common::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
-use tokio_util::codec::Framed;
+use tokio_util::{codec::Framed, sync::CancellationToken};
 use tracing::{debug, trace};
 
 const RELAY_BUFFER_SIZE: usize = 16 * 1024;
+/// 尽力发送 Close 帧的超时时间，避免隧道背压时任务无法退出。
+const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 一条已握手的隧道连接。
 pub struct Tunnel<T> {
@@ -83,6 +88,9 @@ where
     ///
     /// 本地流读到 EOF 时向服务端发送 [`Message::Close`]（半关闭）；
     /// 服务端发送 [`Message::Close`] 时关闭本地流的写方向。
+    ///
+    /// 两个方向通过 [`tokio::join!`] 并行运行：某一方向失败时不会直接丢弃
+    /// 另一方向正在发送的帧，避免服务端读到半帧。
     pub async fn relay<S>(self, local: S) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -90,68 +98,119 @@ where
         let target = self.target;
         let (mut tunnel_sink, mut tunnel_stream) = self.framed.split();
         let (mut local_read, mut local_write) = tokio::io::split(local);
+        let cancel = CancellationToken::new();
+        let cancel_local = cancel.clone();
+        let cancel_tunnel = cancel.clone();
         debug!(%target, "开始本地流 <-> 隧道双向转发");
 
         let local_to_tunnel = async {
             let mut total = 0u64;
             let mut buffer = vec![0u8; RELAY_BUFFER_SIZE];
+            let mut result = Ok(());
             loop {
-                let read = local_read
-                    .read(&mut buffer)
-                    .await
-                    .context("failed to read from local stream")?;
-                if read == 0 {
+                if cancel_local.is_cancelled() {
+                    debug!(%target, bytes = total, "收到停止信号，结束本地流 -> 隧道转发");
                     break;
                 }
-                total += read as u64;
-                trace!(%target, len = read, total, "本地流 -> 隧道数据帧");
-                tunnel_sink
-                    .send(Message::Data(Bytes::copy_from_slice(&buffer[..read])))
-                    .await
-                    .context("failed to send data through tunnel")?;
+                let read = tokio::select! {
+                    _ = cancel_local.cancelled() => {
+                        debug!(%target, bytes = total, "收到停止信号，结束本地流 -> 隧道转发");
+                        break;
+                    }
+                    read = local_read.read(&mut buffer) => read,
+                };
+
+                match read {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        total += read as u64;
+                        trace!(%target, len = read, total, "本地流 -> 隧道数据帧");
+                        let frame = Message::Data(Bytes::copy_from_slice(&buffer[..read]));
+                        if let Err(error) = tunnel_sink.send(frame).await {
+                            result = Err(error).context("failed to send data through tunnel");
+                            cancel.cancel();
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        result = Err(error).context("failed to read from local stream");
+                        cancel.cancel();
+                        break;
+                    }
+                }
             }
-            debug!(%target, bytes = total, "本地流读取结束，发送 Close 帧");
-            tunnel_sink
-                .send(Message::Close)
-                .await
-                .context("failed to send close frame")?;
-            Ok::<u64, anyhow::Error>(total)
+
+            // 本地读结束后向服务端发送 Close，表示不会再发送数据。
+            match timeout(CLOSE_SEND_TIMEOUT, tunnel_sink.send(Message::Close)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => debug!(%target, %error, "发送 Close 帧失败"),
+                Err(_) => debug!(%target, "发送 Close 帧超时"),
+            }
+            (result, total)
         };
 
         let tunnel_to_local = async {
             let mut total = 0u64;
+            let mut result = Ok(());
             loop {
-                let Some(frame) = tunnel_stream.next().await else {
+                if cancel_tunnel.is_cancelled() {
+                    debug!(%target, bytes = total, "收到停止信号，结束隧道 -> 本地流转发");
+                    break;
+                }
+                let next = tokio::select! {
+                    _ = cancel_tunnel.cancelled() => {
+                        debug!(%target, bytes = total, "收到停止信号，结束隧道 -> 本地流转发");
+                        break;
+                    }
+                    next = tunnel_stream.next() => next,
+                };
+
+                let Some(frame) = next else {
                     debug!(%target, bytes = total, "隧道连接已关闭");
                     break;
                 };
-                match frame.context("failed to decode tunnel frame")? {
-                    Message::Data(payload) => {
+
+                match frame {
+                    Ok(Message::Data(payload)) => {
                         total += payload.len() as u64;
                         trace!(%target, len = payload.len(), total, "隧道 -> 本地流数据帧");
-                        local_write
-                            .write_all(&payload)
-                            .await
-                            .context("failed to write to local stream")?;
+                        if let Err(error) = local_write.write_all(&payload).await {
+                            result = Err(error).context("failed to write to local stream");
+                            cancel.cancel();
+                            break;
+                        }
                     }
-                    Message::Close => {
+                    Ok(Message::Close) => {
                         debug!(%target, bytes = total, "收到服务端 Close 帧，关闭本地写方向");
-                        local_write
-                            .shutdown()
-                            .await
-                            .context("failed to shut down local writer")?;
+                        match timeout(CLOSE_SEND_TIMEOUT, local_write.shutdown()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => debug!(%target, %error, "关闭本地写方向失败"),
+                            Err(_) => debug!(%target, "关闭本地写方向超时"),
+                        }
                         break;
                     }
-                    Message::Handshake(_) => {
-                        bail!("unexpected handshake frame after session was established")
+                    Ok(Message::Handshake(_)) => {
+                        result = Err(anyhow!(
+                            "unexpected handshake frame after session was established"
+                        ));
+                        cancel.cancel();
+                        break;
+                    }
+                    Err(error) => {
+                        result = Err(error).context("failed to decode tunnel frame");
+                        cancel.cancel();
+                        break;
                     }
                 }
             }
-            Ok::<u64, anyhow::Error>(total)
+            (result, total)
         };
 
-        let (local_to_tunnel_bytes, tunnel_to_local_bytes) =
-            tokio::try_join!(local_to_tunnel, tunnel_to_local)?;
+        let ((local_result, local_to_tunnel_bytes), (tunnel_result, tunnel_to_local_bytes)) =
+            tokio::join!(local_to_tunnel, tunnel_to_local);
+
+        local_result?;
+        tunnel_result?;
         debug!(
             %target,
             local_to_tunnel = local_to_tunnel_bytes,

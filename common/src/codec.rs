@@ -17,6 +17,9 @@ pub enum CodecError {
     /// 底层长度前缀编解码错误（例如帧超过最大长度）。
     #[error("frame I/O error: {0}")]
     Io(#[from] io::Error),
+    /// 连接在一个帧写完之前就关闭了；对端可能被重置或进程退出。
+    #[error("tunnel closed in the middle of a frame")]
+    TruncatedFrame,
     /// 帧体不符合协议定义。
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -54,6 +57,15 @@ impl Decoder for TunnelCodec {
             return Ok(None);
         };
         Ok(Some(Message::decode(frame.freeze())?))
+    }
+
+    fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.inner.decode(src)? {
+            Some(frame) => Ok(Some(Message::decode(frame.freeze())?)),
+            // 缓冲区为空表示干净关闭；仍有残留字节则说明对端在半帧处断开。
+            None if src.is_empty() => Ok(None),
+            None => Err(CodecError::TruncatedFrame),
+        }
     }
 }
 
@@ -123,6 +135,31 @@ mod tests {
             codec.decode(&mut buffer),
             Err(CodecError::Protocol(ProtocolError::UnknownTag(0xAA)))
         ));
+    }
+
+    #[test]
+    fn decode_eof_reports_truncated_frame() {
+        let mut codec = TunnelCodec::new();
+        let message = Message::Data(Bytes::from_static(b"hello"));
+        let mut buffer = BytesMut::new();
+        codec.encode(message.clone(), &mut buffer).unwrap();
+
+        // 完整帧在 EOF 处仍可正常解码。
+        assert_eq!(codec.decode_eof(&mut buffer).unwrap(), Some(message));
+
+        // 只有部分帧时，说明对端在半帧处断开。
+        let mut buffer = BytesMut::new();
+        codec
+            .encode(Message::Data(Bytes::from_static(b"hello")), &mut buffer)
+            .unwrap();
+        let mut partial = buffer.split_to(buffer.len() - 2);
+        assert!(matches!(
+            codec.decode_eof(&mut partial),
+            Err(CodecError::TruncatedFrame)
+        ));
+
+        // 空缓冲区是干净关闭。
+        assert!(codec.decode_eof(&mut BytesMut::new()).unwrap().is_none());
     }
 
     #[test]

@@ -226,7 +226,15 @@ async fn handle_connection(
     info!(%peer, target = %handshake.target, "会话已建立");
 
     debug!(%peer, target = %handshake.target, "开始双向转发");
-    let stats = relay::relay(framed, upstream, idle_timeout).await?;
+    let stats = match relay::relay(framed, upstream, idle_timeout).await {
+        Ok(stats) => stats,
+        Err(error) if loach_common::error::is_connection_closed(error.chain()) => {
+            // 客户端取消请求、目标主机提前关闭等都属正常结束，不算会话异常。
+            debug!(%peer, target = %handshake.target, %error, "会话因对端断开而结束");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     debug!(
         %peer,
         sent = stats.client_to_upstream,

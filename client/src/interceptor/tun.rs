@@ -5,7 +5,10 @@
 //! 2. 将网卡上的 IP 包送入 `netstack-smoltcp` 用户态协议栈，由它完成 TCP 握手；
 //! 3. 每建立一条 TCP 连接，就向服务端打开一条隧道并将连接双向转发。
 
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -17,7 +20,7 @@ use tun::AbstractDevice;
 
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
 use crate::{
-    config::{ClientConfig, parse_cidr},
+    config::{ClientConfig, DnsMode, parse_cidr},
     tunnel::Tunnel,
 };
 
@@ -47,8 +50,9 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         .unwrap_or_else(|_| config.tun.name.clone());
     info!(device = %device_name, mtu = config.tun.mtu, "TUN 设备已创建");
 
-    let server_addrs = resolve_server(&config.server.address).await?;
-    let _routes = install_routes(config, &device_name, &server_addrs);
+    let server_addrs = Arc::new(resolve_server(&config.server.address).await?);
+    let server_ips: Vec<IpAddr> = server_addrs.iter().map(|addr| addr.ip()).collect();
+    let _routes = install_routes(config, &device_name, &server_ips);
 
     let framed = device.into_framed();
     let (mut tun_sink, mut tun_stream) = framed.split();
@@ -87,10 +91,12 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         debug!("TUN 写入任务结束");
     });
 
-    // TUN -> netstack；ICMP Echo 请求改走隧道，由服务端发起真实 ping。
-    let icmp_server_addr = config.server.address.clone();
-    let icmp_authenticator = Arc::clone(&authenticator);
-    let icmp_tun_tx = tun_tx.clone();
+    // TUN -> netstack；DNS/ICMP Echo 请求改走隧道，由服务端代为处理。
+    let intercept_dns = config.dns.mode == DnsMode::Server;
+    let forward_server_addrs = Arc::clone(&server_addrs);
+    let forward_authenticator = Arc::clone(&authenticator);
+    let forward_tun_tx = tun_tx.clone();
+    let tun_mtu = usize::from(config.tun.mtu);
     tokio::spawn(async move {
         let mut packets = 0u64;
         let mut dropped_non_tcp = 0u64;
@@ -106,19 +112,51 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                         debug!(packets, "TUN -> netstack 包计数");
                     }
 
+                    if intercept_dns {
+                        if let Some(query) = super::dns::parse_query(&packet) {
+                            trace!(
+                                server = %query.destination,
+                                port = query.destination_port,
+                                "拦截 DNS 查询"
+                            );
+                            let server_addrs = Arc::clone(&forward_server_addrs);
+                            let authenticator = Arc::clone(&forward_authenticator);
+                            let tun_tx = forward_tun_tx.clone();
+                            tokio::spawn(async move {
+                                if let Err(error) = super::dns::forward(
+                                    query,
+                                    &server_addrs,
+                                    &authenticator,
+                                    &tun_tx,
+                                    tun_mtu,
+                                )
+                                .await
+                                {
+                                    let error = loach_common::error::format_chain(error.chain());
+                                    debug!(%error, "DNS 转发失败");
+                                }
+                            });
+                            continue;
+                        }
+                    }
+
                     if let Some(request) = super::icmp::parse_echo_request(&packet) {
                         trace!(
                             source = %request.source,
                             destination = %request.destination,
                             "拦截 ICMP Echo 请求"
                         );
-                        let server_addr = icmp_server_addr.clone();
-                        let authenticator = Arc::clone(&icmp_authenticator);
-                        let tun_tx = icmp_tun_tx.clone();
+                        let server_addrs = Arc::clone(&forward_server_addrs);
+                        let authenticator = Arc::clone(&forward_authenticator);
+                        let tun_tx = forward_tun_tx.clone();
                         tokio::spawn(async move {
-                            if let Err(error) =
-                                super::icmp::forward(request, &server_addr, &authenticator, &tun_tx)
-                                    .await
+                            if let Err(error) = super::icmp::forward(
+                                request,
+                                &server_addrs,
+                                &authenticator,
+                                &tun_tx,
+                            )
+                            .await
                             {
                                 let error = loach_common::error::format_chain(error.chain());
                                 debug!(%error, "ICMP 转发失败");
@@ -134,10 +172,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                             debug!(
                                 ?protocol,
                                 len = packet.len(),
-                                "TUN 目前只代理 TCP 与 ICMP Echo，其他协议的包会被丢弃"
+                                "TUN 目前只代理 TCP、DNS 与 ICMP Echo，其他协议的包会被丢弃"
                             );
                         } else if dropped_non_tcp % 1024 == 0 {
-                            debug!(dropped_non_tcp, "非 TCP/ICMP 包持续被丢弃");
+                            debug!(dropped_non_tcp, "非 TCP/DNS/ICMP 包持续被丢弃");
                         }
                     }
                     if let Err(error) = stack_sink.send(packet).await {
@@ -183,7 +221,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     });
 
     info!(server = %config.server.address, "流量拦截已启动");
-    accept_connections(tcp_listener, config.server.address.clone(), authenticator).await
+    accept_connections(tcp_listener, server_addrs, authenticator).await
 }
 
 fn build_configuration(config: &ClientConfig) -> Result<tun::Configuration> {
@@ -203,24 +241,28 @@ fn build_configuration(config: &ClientConfig) -> Result<tun::Configuration> {
     Ok(configuration)
 }
 
-async fn resolve_server(address: &str) -> Result<Vec<IpAddr>> {
-    let addrs: Vec<_> = tokio::net::lookup_host(address)
+/// 在安装 TUN 路由之前解析服务端地址并缓存，避免后续建连依赖 DNS。
+async fn resolve_server(address: &str) -> Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(address)
         .await
         .with_context(|| format!("failed to resolve server address `{address}`"))?
         .collect();
     if addrs.is_empty() {
-        bail!("server address `{address}` resolved to no IP addresses");
+        bail!("server address `{address}` resolved to no addresses");
     }
 
-    let mut ips: Vec<IpAddr> = addrs.into_iter().map(|addr| addr.ip()).collect();
-    ips.sort();
-    ips.dedup();
-    Ok(ips)
+    let mut unique: Vec<SocketAddr> = Vec::new();
+    for addr in addrs {
+        if !unique.contains(&addr) {
+            unique.push(addr);
+        }
+    }
+    Ok(unique)
 }
 
 async fn accept_connections(
     mut tcp_listener: TcpListener,
-    server_addr: String,
+    server_addrs: Arc<Vec<SocketAddr>>,
     authenticator: Arc<Authenticator>,
 ) -> Result<()> {
     let mut connections = JoinSet::new();
@@ -229,10 +271,10 @@ async fn accept_connections(
         debug!(%local_addr, target = %target, "准备建立隧道连接");
         info!(%local_addr, target = %target, "拦截到 TCP 连接");
 
-        let server_addr = server_addr.clone();
+        let server_addrs = Arc::clone(&server_addrs);
         let authenticator = Arc::clone(&authenticator);
         connections.spawn(async move {
-            match Tunnel::connect(&server_addr, target.clone(), &authenticator).await {
+            match Tunnel::connect(&server_addrs, target.clone(), &authenticator).await {
                 Ok(tunnel) => {
                     debug!(%local_addr, target = %target, "隧道已建立，开始双向转发");
                     if let Err(error) = tunnel.relay(stream).await {
@@ -311,7 +353,7 @@ exclude = ["127.0.0.0/8"]
     #[tokio::test]
     async fn resolves_server_ip() {
         let addresses = resolve_server("127.0.0.1:8443").await.unwrap();
-        assert_eq!(addresses, vec![IpAddr::from([127, 0, 0, 1])]);
+        assert_eq!(addresses, vec![SocketAddr::from(([127, 0, 0, 1], 8443))]);
     }
 
     #[tokio::test]

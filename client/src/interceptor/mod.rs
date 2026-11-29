@@ -10,7 +10,9 @@ use anyhow::Result;
 
 use crate::config::ClientConfig;
 
+mod dns;
 mod icmp;
+mod packet;
 mod route;
 pub mod tproxy;
 pub mod tun;

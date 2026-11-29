@@ -5,7 +5,7 @@
 //! 即可看到代理链路的真实可达性与 RTT。由于是应用层转发，TTL 为合成值。
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -19,6 +19,7 @@ use loach_common::{
 use tokio::{sync::mpsc::UnboundedSender, time::timeout};
 use tracing::{debug, trace};
 
+use super::packet::ones_complement_sum;
 use crate::tunnel::Tunnel;
 
 /// 等待服务端 ICMP 回复的超时时间。
@@ -142,13 +143,13 @@ pub fn build_echo_reply(request: &IcmpEchoRequest, reply: &[u8]) -> Option<Vec<u
 /// 拦截一个 ICMP Echo 请求：建立隧道、转发请求并把回复写回 TUN。
 pub async fn forward(
     request: IcmpEchoRequest,
-    server_addr: &str,
+    server_addrs: &[SocketAddr],
     authenticator: &Authenticator,
     tun_tx: &UnboundedSender<Vec<u8>>,
 ) -> Result<()> {
     let target = TargetAddr::Icmp(request.destination);
     debug!(%target, "拦截到 ICMP Echo 请求，建立隧道");
-    let tunnel = Tunnel::connect(server_addr, target.clone(), authenticator)
+    let tunnel = Tunnel::connect(server_addrs, target.clone(), authenticator)
         .await
         .context("failed to connect server for icmp")?;
     let mut framed = tunnel.into_inner();
@@ -216,23 +217,6 @@ fn icmpv6_checksum(source: Ipv6Addr, destination: Ipv6Addr, icmp: &[u8]) -> u16 
     data.extend_from_slice(&[0, 0, 0, 58]);
     data.extend_from_slice(icmp);
     ones_complement_sum(&data)
-}
-
-/// 16 位反码求和（Internet checksum）。
-fn ones_complement_sum(data: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for chunk in data.chunks(2) {
-        let word = if chunk.len() == 2 {
-            u16::from_be_bytes([chunk[0], chunk[1]])
-        } else {
-            u16::from_be_bytes([chunk[0], 0])
-        };
-        sum += u32::from(word);
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 #[cfg(test)]

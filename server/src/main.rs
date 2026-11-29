@@ -12,7 +12,7 @@ use loach_common::{
     crypto::Authenticator,
     protocol::{Message, TargetAddr},
 };
-use loach_server::{config::ServerConfig, icmp, relay, session};
+use loach_server::{config::ServerConfig, dns, icmp, relay, session};
 use tokio::{
     net::{TcpListener, TcpStream},
     signal,
@@ -71,6 +71,8 @@ async fn run(config: ServerConfig) -> Result<()> {
     let authenticator = Arc::new(
         Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?,
     );
+    let dns_upstream = config.dns.upstream_addr()?;
+    debug!(?dns_upstream, "服务端 DNS 上游解析器");
 
     serve(
         listener,
@@ -78,6 +80,7 @@ async fn run(config: ServerConfig) -> Result<()> {
         Duration::from_secs(config.timeout.connect_secs),
         Duration::from_secs(config.timeout.idle_secs),
         config.server.max_sessions,
+        dns_upstream,
         shutdown_signal(),
     )
     .await
@@ -94,6 +97,7 @@ async fn serve<S>(
     connect_timeout: Duration,
     idle_timeout: Duration,
     max_sessions: usize,
+    dns_upstream: Option<SocketAddr>,
     shutdown: S,
 ) -> Result<()>
 where
@@ -140,6 +144,7 @@ where
                                 authenticator,
                                 connect_timeout,
                                 idle_timeout,
+                                dns_upstream,
                             )
                             .await
                             {
@@ -186,6 +191,7 @@ async fn handle_connection(
     authenticator: Arc<Authenticator>,
     connect_timeout: Duration,
     idle_timeout: Duration,
+    dns_upstream: Option<SocketAddr>,
 ) -> Result<()> {
     socket
         .set_nodelay(true)
@@ -210,14 +216,25 @@ async fn handle_connection(
         "收到握手帧"
     );
 
-    // ICMP 不是字节流，单独走一次请求/响应，不进入 TCP 转发路径。
-    if let TargetAddr::Icmp(target) = &handshake.target {
-        session::authenticate(&handshake, &authenticator)
-            .with_context(|| format!("failed to establish session for {peer}"))?;
-        debug!(%peer, %target, "ICMP 会话已建立");
-        return icmp::handle(framed, *target, connect_timeout)
-            .await
-            .with_context(|| format!("icmp session failed for {peer}"));
+    // ICMP/DNS 不是字节流，单独走一次请求/响应，不进入 TCP 转发路径。
+    match &handshake.target {
+        TargetAddr::Icmp(target) => {
+            session::authenticate(&handshake, &authenticator)
+                .with_context(|| format!("failed to establish session for {peer}"))?;
+            debug!(%peer, %target, "ICMP 会话已建立");
+            return icmp::handle(framed, *target, connect_timeout)
+                .await
+                .with_context(|| format!("icmp session failed for {peer}"));
+        }
+        TargetAddr::Dns => {
+            session::authenticate(&handshake, &authenticator)
+                .with_context(|| format!("failed to establish session for {peer}"))?;
+            debug!(%peer, "DNS 会话已建立");
+            return dns::handle(framed, dns_upstream, connect_timeout)
+                .await
+                .with_context(|| format!("dns session failed for {peer}"));
+        }
+        _ => {}
     }
 
     debug!(%peer, target = %handshake.target, "正在连接目标主机");
@@ -329,6 +346,7 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(2),
             1,
+            None,
             std::future::pending::<()>(),
         ));
 

@@ -28,6 +28,9 @@ loach/
 │       │   ├── mod.rs
 │       │   ├── route.rs        # Linux TUN 路由安装/清理（含服务端地址防回环）
 │       │   ├── tun.rs          # (方案A) TUN 设备读写与用户态协议栈转换
+│       │   ├── icmp.rs         # ICMP Echo 拦截与转发
+│       │   ├── dns.rs          # DNS 查询拦截与服务端解析
+│       │   ├── packet.rs       # IP/UDP 校验和等报文工具
 │       │   └── tproxy.rs       # (方案B) Linux 透明代理与 SO_ORIGINAL_DST 提取
 │       └── tunnel.rs           # 与 Server 建立连接、握手与隧道转发
 └── server/                     # 服务端二进制程序（运行在远程代理服务器）
@@ -37,6 +40,8 @@ loach/
         ├── main.rs             # 入口、端口监听、优雅停机（Graceful Shutdown）
         ├── config.rs           # 服务端配置解析与校验
         ├── session.rs          # 校验握手，解析目标地址并发起真实 TCP 连接
+        ├── icmp.rs             # 服务端 ICMP Echo 探测
+        ├── dns.rs              # 服务端 DNS 解析（转发上游）
         └── relay.rs            # 双向全双工数据转发（隧道帧 <-> TCP 流）
 ```
 
@@ -87,6 +92,24 @@ cargo run -p loach-client -- config/client.toml
 > TUN 会被直接丢弃，导致域名解析要等完超时重试（表现为 `ping 域名`、浏览器启动
 > 特别慢）。也可以用 `route.exclude` 手动指定其他需要直连的网段。
 
+# DNS 解析位置
+默认由客户端本地解析 DNS（查询绕过 TUN、直接走物理网络）。如果希望应用拿到的
+地址与服务端网络视角一致（例如服务端有区域 DNS、客户端与服务端 DNS 结果不同），
+可以在客户端配置中改为由服务端解析：
+
+```toml
+[dns]
+mode = "server"
+```
+
+开启后，客户端会拦截发往 DNS 服务器的 UDP 查询，经隧道交给服务端；服务端使用
+自己的上游 DNS 解析并把原始响应返回，应用无感知。服务端的上游可通过
+`config/server.toml` 的 `[dns] upstream` 指定，缺省读取系统 `/etc/resolv.conf`。
+
+> 注意：目前只转发 UDP:53；DNS over TCP（大响应回退）仍按普通 TCP 连接代理到
+> 原 DNS 服务器。服务端解析模式下，客户端自身连接服务端使用启动时缓存的地址，
+> 不再重新解析 DNS。
+
 # ICMP（ping）支持
 客户端会拦截发往 TUN 的 ICMP Echo Request，通过隧道交给服务端，由服务端向真实目标发送 ICMP 请求并回传结果，因此 `ping` 反映的是「经代理链路」的真实可达性与 RTT。
 
@@ -136,6 +159,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] 客户端握手连接与本地流双向转发
 - [x] 客户端 TUN 虚拟网卡拦截（`tun` + `netstack-smoltcp`）
 - [x] ICMP Echo 拦截（`ping` 经服务端真实探测目标）
+- [x] DNS 解析位置可选（客户端本地 / 服务端解析）
 - [x] Linux 自动路由安装与退出清理（含服务端地址防回环）
 - [ ] macOS / Windows 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）

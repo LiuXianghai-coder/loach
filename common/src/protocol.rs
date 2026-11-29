@@ -51,6 +51,7 @@ const ADDR_IPV6: u8 = 0x02;
 const ADDR_DOMAIN: u8 = 0x03;
 const ADDR_ICMPV4: u8 = 0x04;
 const ADDR_ICMPV6: u8 = 0x05;
+const ADDR_DNS: u8 = 0x06;
 
 /// 代理目标地址。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -63,6 +64,8 @@ pub enum TargetAddr {
     Domain { host: String, port: u16 },
     /// ICMP Echo 目标（只有 IP，没有端口）。
     Icmp(IpAddr),
+    /// 由服务端解析 DNS 查询（没有具体目标地址）。
+    Dns,
 }
 
 impl TargetAddr {
@@ -71,7 +74,7 @@ impl TargetAddr {
         match self {
             TargetAddr::Ipv4(_, port) | TargetAddr::Ipv6(_, port) => *port,
             TargetAddr::Domain { port, .. } => *port,
-            TargetAddr::Icmp(_) => 0,
+            TargetAddr::Icmp(_) | TargetAddr::Dns => 0,
         }
     }
 
@@ -111,6 +114,7 @@ impl TargetAddr {
                     dst.put_slice(&ip.octets());
                 }
             },
+            TargetAddr::Dns => dst.put_u8(ADDR_DNS),
         }
         Ok(())
     }
@@ -152,6 +156,7 @@ impl TargetAddr {
                 let octets = take_array::<16>(src)?;
                 Ok(TargetAddr::Icmp(IpAddr::V6(Ipv6Addr::from(octets))))
             }
+            ADDR_DNS => Ok(TargetAddr::Dns),
             other => Err(ProtocolError::UnknownAddressType(other)),
         }
     }
@@ -170,6 +175,10 @@ impl FromStr for TargetAddr {
     type Err = ProtocolError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "dns" || value == "dns://" {
+            return Ok(TargetAddr::Dns);
+        }
+
         if let Some(rest) = value.strip_prefix("icmp://") {
             let rest = rest
                 .strip_prefix('[')
@@ -213,6 +222,7 @@ impl fmt::Display for TargetAddr {
                 IpAddr::V4(ip) => write!(f, "icmp://{ip}"),
                 IpAddr::V6(ip) => write!(f, "icmp://[{ip}]"),
             },
+            TargetAddr::Dns => write!(f, "dns://"),
         }
     }
 }
@@ -432,6 +442,16 @@ mod tests {
         assert_eq!(decode_target(&target), target);
         let target = TargetAddr::Icmp("2001:db8::1".parse().unwrap());
         assert_eq!(decode_target(&target), target);
+    }
+
+    #[test]
+    fn dns_target_roundtrip() {
+        let target = TargetAddr::Dns;
+        assert_eq!(decode_target(&target), target);
+        assert_eq!("dns://".parse::<TargetAddr>().unwrap(), TargetAddr::Dns);
+        assert_eq!("dns".parse::<TargetAddr>().unwrap(), TargetAddr::Dns);
+        assert_eq!(TargetAddr::Dns.to_string(), "dns://");
+        assert_eq!(TargetAddr::Dns.port(), 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! 与 Server 建立隧道连接、完成握手，并在本地流与隧道之间双向转发。
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use bytes::{Bytes, BytesMut};
@@ -31,9 +31,11 @@ pub struct Tunnel<T> {
 impl Tunnel<TcpStream> {
     /// 连接服务端并发送握手帧。
     ///
+    /// 传入的是启动时解析好的服务端地址列表，逐个尝试直到成功；这样也能
+    /// 避免每次建连都依赖 DNS（服务端 DNS 模式下客户端自身可能需要它）。
     /// token 是对目标地址做 HMAC-SHA256 得到的签名，服务端会用相同密钥校验。
     pub async fn connect(
-        server_addr: &str,
+        server_addrs: &[SocketAddr],
         target: TargetAddr,
         authenticator: &Authenticator,
     ) -> Result<Self> {
@@ -43,14 +45,12 @@ impl Tunnel<TcpStream> {
             .context("failed to encode target address")?;
         let token = authenticator.sign(&signed);
 
-        debug!(%server_addr, target = %target, "正在连接服务端");
-        let stream = TcpStream::connect(server_addr)
-            .await
-            .with_context(|| format!("failed to connect to server `{server_addr}`"))?;
+        debug!(server = ?server_addrs, target = %target, "正在连接服务端");
+        let stream = connect_server(server_addrs).await?;
         stream
             .set_nodelay(true)
             .context("failed to set TCP_NODELAY")?;
-        debug!(%server_addr, target = %target, "服务端 TCP 连接已建立");
+        debug!(server = ?server_addrs, target = %target, "服务端 TCP 连接已建立");
 
         let mut framed = Framed::new(stream, TunnelCodec::new());
         let handshake = Message::Handshake(Handshake::new(
@@ -65,6 +65,23 @@ impl Tunnel<TcpStream> {
         debug!(target = %target, "握手帧已发送");
 
         Ok(Self { framed, target })
+    }
+}
+
+async fn connect_server(server_addrs: &[SocketAddr]) -> Result<TcpStream> {
+    let mut last_error = None;
+    for addr in server_addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                debug!(%addr, %error, "连接服务端失败，尝试下一个地址");
+                last_error = Some(error);
+            }
+        }
+    }
+    match last_error {
+        Some(error) => Err(error).context("failed to connect to any server address"),
+        None => Err(anyhow!("no server address configured")),
     }
 }
 
@@ -254,7 +271,7 @@ mod tests {
         });
 
         let authenticator = Authenticator::new("secret").unwrap();
-        let tunnel = Tunnel::connect(&server_addr.to_string(), target, &authenticator)
+        let tunnel = Tunnel::connect(&[server_addr], target, &authenticator)
             .await
             .unwrap();
         assert_eq!(tunnel.target().to_string(), "example.com:443");

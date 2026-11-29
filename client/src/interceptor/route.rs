@@ -21,7 +21,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 #[cfg(target_os = "linux")]
-use crate::config::parse_cidr;
+use crate::config::{DnsMode, parse_cidr};
 
 /// 路由守卫：在 Drop 时删除本次安装的路由。
 #[cfg(target_os = "linux")]
@@ -90,15 +90,6 @@ pub(super) fn install(
     }
 }
 
-/// 系统 DNS 配置文件；systemd-resolved 的上游服务器单独记录在
-/// `/run/systemd/resolve/resolv.conf` 中，需要一并读取。
-#[cfg(target_os = "linux")]
-const DNS_CONFIG_PATHS: &[&str] = &[
-    "/etc/resolv.conf",
-    "/run/systemd/resolve/resolv.conf",
-    "/run/resolvconf/resolv.conf",
-];
-
 #[cfg(target_os = "linux")]
 fn install_linux(config: &ClientConfig, device_name: &str, server_addrs: &[IpAddr]) -> RouteGuard {
     let mut guard = RouteGuard {
@@ -162,29 +153,14 @@ fn install_linux(config: &ClientConfig, device_name: &str, server_addrs: &[IpAdd
         }
     }
 
-    // 3. DNS 服务器绕过 TUN。
-    //
-    // 当前用户态协议栈只代理 TCP，发往外部 DNS 的 UDP 查询会被直接丢弃，
-    // 解析器只能等到超时/重试结束，表现为 ping、浏览器等访问域名时启动很慢。
-    // 为 DNS 服务器添加更具体的路由，让解析查询走物理网络。
-    for addr in dns_servers_to_bypass(&config.route.cidrs) {
-        if covered_server_addrs.contains(&addr) {
-            continue;
+    // 3. DNS 解析位置：
+    //    - client：让 DNS 查询绕过 TUN，由本地解析器直接访问 DNS 服务器；
+    //    - server：把 DNS 服务器路由进 TUN，由客户端拦截后交给服务端解析。
+    match config.dns.mode {
+        DnsMode::Client => {
+            install_dns_bypass_routes(&mut guard, &config.route.cidrs, &covered_server_addrs)
         }
-        match current_route(addr) {
-            Ok(route) if route.is_local() => {
-                debug!(%addr, "DNS 服务器是本机地址，无需添加绕过路由");
-            }
-            Ok(route) => match guard.add_host_exception(addr, &route) {
-                Ok(()) => info!(%addr, "已为 DNS 服务器添加绕过 TUN 的路由"),
-                Err(error) => warn!(
-                    %addr,
-                    %error,
-                    "无法为 DNS 服务器添加绕过路由，域名解析可能变慢"
-                ),
-            },
-            Err(error) => warn!(%addr, %error, "无法查询 DNS 服务器路由，跳过绕过"),
-        }
+        DnsMode::Server => install_dns_capture_routes(&mut guard, server_addrs),
     }
 
     // 4. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
@@ -245,44 +221,84 @@ fn install_exclude_routes(guard: &mut RouteGuard, cidrs: &[String], excludes: &[
     }
 }
 
-/// 解析 `resolv.conf` 中的 `nameserver` 地址。
+/// 本地解析模式：为 DNS 服务器添加绕过 TUN 的路由。
+///
+/// 当前用户态协议栈只代理 TCP，发往外部 DNS 的 UDP 查询会被直接丢弃，
+/// 解析器只能等到超时/重试结束，表现为 ping、浏览器等访问域名时启动很慢。
 #[cfg(target_os = "linux")]
-fn parse_nameservers(text: &str) -> Vec<IpAddr> {
-    let mut servers: Vec<IpAddr> = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        if parts.next() != Some("nameserver") {
+fn install_dns_bypass_routes(
+    guard: &mut RouteGuard,
+    cidrs: &[String],
+    covered_server_addrs: &[IpAddr],
+) {
+    for addr in dns_servers_to_bypass(cidrs) {
+        if covered_server_addrs.contains(&addr) {
             continue;
         }
-        let Some(value) = parts.next() else {
-            continue;
-        };
-        // IPv6 链路本地地址可能带有 `%interface` 后缀。
-        let value = value.split('%').next().unwrap_or(value);
-        if let Ok(addr) = value.parse::<IpAddr>() {
-            if !servers.contains(&addr) {
-                servers.push(addr);
+        match current_route(addr) {
+            Ok(route) if route.is_local() => {
+                debug!(%addr, "DNS 服务器是本机地址，无需添加绕过路由");
             }
+            Ok(route) => match guard.add_host_exception(addr, &route) {
+                Ok(()) => info!(%addr, "已为 DNS 服务器添加绕过 TUN 的路由"),
+                Err(error) => warn!(
+                    %addr,
+                    %error,
+                    "无法为 DNS 服务器添加绕过路由，域名解析可能变慢"
+                ),
+            },
+            Err(error) => warn!(%addr, %error, "无法查询 DNS 服务器路由，跳过绕过"),
         }
     }
-    servers
+}
+
+/// 服务端解析模式：把 DNS 服务器路由进 TUN，让客户端拦截查询。
+#[cfg(target_os = "linux")]
+fn install_dns_capture_routes(guard: &mut RouteGuard, server_addrs: &[IpAddr]) {
+    for addr in loach_common::dns::system_nameservers() {
+        if addr.is_loopback() || addr.is_unspecified() || is_link_local(addr) {
+            debug!(%addr, "跳过本机/链路本地的 DNS 服务器");
+            continue;
+        }
+        if server_addrs.contains(&addr) {
+            debug!(%addr, "DNS 服务器与服务端同地址，保留服务端排除路由");
+            continue;
+        }
+        let prefix = host_prefix(addr);
+        match guard.add_tun_route(&prefix) {
+            Ok(()) => debug!(%addr, "已将 DNS 服务器路由到 TUN，查询将由服务端解析"),
+            Err(error) => warn!(
+                %addr,
+                %error,
+                "无法把 DNS 服务器路由到 TUN，该服务器的查询仍会直连"
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_link_local(addr: IpAddr) -> bool {
+    match addr {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_prefix(addr: IpAddr) -> String {
+    match addr {
+        IpAddr::V4(_) => format!("{addr}/32"),
+        IpAddr::V6(_) => format!("{addr}/128"),
+    }
 }
 
 /// 找出需要绕过 TUN 的 DNS 服务器地址。
 #[cfg(target_os = "linux")]
 fn dns_servers_to_bypass(cidrs: &[String]) -> Vec<IpAddr> {
-    let mut servers: Vec<IpAddr> = Vec::new();
-    for path in DNS_CONFIG_PATHS {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        for addr in parse_nameservers(&text) {
-            if is_covered_by(cidrs, addr) && !servers.contains(&addr) {
-                servers.push(addr);
-            }
-        }
-    }
-    servers
+    loach_common::dns::system_nameservers()
+        .into_iter()
+        .filter(|addr| is_covered_by(cidrs, *addr))
+        .collect()
 }
 
 /// 判断地址是否会落进 `route.cidrs`（即会被送进 TUN）。
@@ -592,26 +608,6 @@ mod tests {
             8,
             "2001:db8::1".parse().unwrap()
         ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn parses_nameservers_from_resolv_conf() {
-        let text = "\
-# generated file
-nameserver 192.168.0.3
-nameserver 127.0.0.53
-nameserver fe80::1%3
-search example.com
-domain example.com
-";
-        let expected: Vec<IpAddr> = vec![
-            "192.168.0.3".parse().unwrap(),
-            "127.0.0.53".parse().unwrap(),
-            "fe80::1".parse().unwrap(),
-        ];
-        assert_eq!(parse_nameservers(text), expected);
-        assert!(parse_nameservers("nameserver\nnameserver not-an-ip\n").is_empty());
     }
 
     #[cfg(target_os = "linux")]

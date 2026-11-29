@@ -3,5 +3,6 @@
 pub mod cli;
 pub mod codec;
 pub mod crypto;
+pub mod dns;
 pub mod error;
 pub mod protocol;

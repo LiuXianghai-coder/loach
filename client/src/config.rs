@@ -20,6 +20,28 @@ pub struct ClientConfig {
     pub tun: TunConfig,
     #[serde(default)]
     pub route: RouteConfig,
+    #[serde(default)]
+    pub dns: DnsConfig,
+}
+
+/// DNS 解析位置。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DnsMode {
+    /// 由客户端本地解析，DNS 查询走物理网络（默认）。
+    #[default]
+    Client,
+    /// 把 DNS 查询经隧道交给服务端解析。
+    Server,
+}
+
+/// DNS 配置。
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    /// 解析位置：`client`（本地）或 `server`（服务端）。
+    #[serde(default)]
+    pub mode: DnsMode,
 }
 
 /// 服务端连接配置。
@@ -141,6 +163,9 @@ address = "10.88.0.1/24"
 [route]
 cidrs = ["0.0.0.0/0"]
 exclude = ["127.0.0.0/8"]
+
+[dns]
+mode = "client"
 "#;
 
     #[test]
@@ -153,6 +178,19 @@ exclude = ["127.0.0.0/8"]
         assert_eq!(config.tun.address, "10.88.0.1/24");
         assert_eq!(config.route.cidrs, ["0.0.0.0/0"]);
         assert_eq!(config.route.exclude, ["127.0.0.0/8"]);
+        assert_eq!(config.dns.mode, DnsMode::Client);
+    }
+
+    #[test]
+    fn parses_dns_mode() {
+        let text = SAMPLE.replace(r#"mode = "client""#, r#"mode = "server""#);
+        assert_eq!(
+            ClientConfig::parse(&text).unwrap().dns.mode,
+            DnsMode::Server
+        );
+
+        let text = SAMPLE.replace(r#"mode = "client""#, r#"mode = "upstream""#);
+        assert!(ClientConfig::parse(&text).is_err());
     }
 
     #[test]
@@ -171,6 +209,7 @@ address = "10.88.0.1/24"
         assert_eq!(config.tun.name, DEFAULT_TUN_NAME);
         assert_eq!(config.tun.mtu, DEFAULT_TUN_MTU);
         assert_eq!(config.route, RouteConfig::default());
+        assert_eq!(config.dns, DnsConfig::default());
     }
 
     #[test]

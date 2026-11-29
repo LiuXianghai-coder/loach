@@ -1,6 +1,10 @@
 //! 服务端配置解析与校验。
 
-use std::{fs, net::SocketAddr, path::Path};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -21,6 +25,42 @@ pub struct ServerConfig {
     pub server: ServerSection,
     #[serde(default)]
     pub timeout: TimeoutConfig,
+    #[serde(default)]
+    pub dns: DnsConfig,
+}
+
+/// 服务端 DNS 解析配置。
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DnsConfig {
+    /// 上游 DNS 服务器，格式为 `ip:port` 或 `ip`（默认端口 53）。
+    ///
+    /// 不配置时读取系统 `/etc/resolv.conf` 中的第一个地址。
+    #[serde(default)]
+    pub upstream: Option<String>,
+}
+
+impl DnsConfig {
+    /// 解析实际使用的上游 DNS 地址。
+    pub fn upstream_addr(&self) -> Result<Option<SocketAddr>> {
+        match &self.upstream {
+            Some(value) => Ok(Some(parse_upstream(value)?)),
+            None => Ok(loach_common::dns::system_nameservers()
+                .into_iter()
+                .next()
+                .map(|ip| SocketAddr::new(ip, 53))),
+        }
+    }
+}
+
+fn parse_upstream(value: &str) -> Result<SocketAddr> {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let ip: IpAddr = value
+        .parse()
+        .with_context(|| format!("invalid dns.upstream `{value}`"))?;
+    Ok(SocketAddr::new(ip, 53))
 }
 
 /// 监听配置。
@@ -94,6 +134,9 @@ impl ServerConfig {
         if self.timeout.idle_secs == 0 {
             bail!("timeout.idle_secs must be greater than 0");
         }
+        if let Some(upstream) = &self.dns.upstream {
+            parse_upstream(upstream)?;
+        }
         Ok(())
     }
 }
@@ -122,6 +165,9 @@ token = "secret"
 [timeout]
 connect_secs = 5
 idle_secs = 120
+
+[dns]
+upstream = "1.1.1.1:53"
 "#;
 
     #[test]
@@ -132,6 +178,27 @@ idle_secs = 120
         assert_eq!(config.server.max_sessions, DEFAULT_MAX_SESSIONS);
         assert_eq!(config.timeout.connect_secs, 5);
         assert_eq!(config.timeout.idle_secs, 120);
+        assert_eq!(
+            config.dns.upstream_addr().unwrap(),
+            Some(SocketAddr::from(([1, 1, 1, 1], 53)))
+        );
+    }
+
+    #[test]
+    fn parses_dns_upstream_forms() {
+        assert_eq!(
+            parse_upstream("1.1.1.1").unwrap(),
+            SocketAddr::from(([1, 1, 1, 1], 53))
+        );
+        assert_eq!(
+            parse_upstream("1.1.1.1:5353").unwrap(),
+            SocketAddr::from(([1, 1, 1, 1], 5353))
+        );
+        assert_eq!(
+            parse_upstream("[::1]:53").unwrap(),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 53))
+        );
+        assert!(parse_upstream("not-an-ip").is_err());
     }
 
     #[test]

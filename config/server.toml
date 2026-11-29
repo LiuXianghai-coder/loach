@@ -14,3 +14,8 @@ max_sessions = 256
 connect_secs = 10
 # 会话空闲超时时间（秒）
 idle_secs = 300
+
+[dns]
+# 客户端选择由服务端解析 DNS 时使用的上游服务器（ip:port 或 ip）。
+# 不配置时读取系统 /etc/resolv.conf 中的第一个 DNS 服务器。
+# upstream = "1.1.1.1:53"

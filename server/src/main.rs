@@ -10,9 +10,9 @@ use loach_common::{
     cli::{CliError, ColorChoice, Options},
     codec::TunnelCodec,
     crypto::Authenticator,
-    protocol::Message,
+    protocol::{Message, TargetAddr},
 };
-use loach_server::{config::ServerConfig, relay, session};
+use loach_server::{config::ServerConfig, icmp, relay, session};
 use tokio::{
     net::{TcpListener, TcpStream},
     signal,
@@ -209,6 +209,16 @@ async fn handle_connection(
         token_len = handshake.token.len(),
         "收到握手帧"
     );
+
+    // ICMP 不是字节流，单独走一次请求/响应，不进入 TCP 转发路径。
+    if let TargetAddr::Icmp(target) = &handshake.target {
+        session::authenticate(&handshake, &authenticator)
+            .with_context(|| format!("failed to establish session for {peer}"))?;
+        debug!(%peer, %target, "ICMP 会话已建立");
+        return icmp::handle(framed, *target, connect_timeout)
+            .await
+            .with_context(|| format!("icmp session failed for {peer}"));
+    }
 
     debug!(%peer, target = %handshake.target, "正在连接目标主机");
     let upstream = session::open_upstream(&handshake, &authenticator, connect_timeout)

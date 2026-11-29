@@ -576,6 +576,7 @@ dependencies = [
  "futures-util",
  "loach-common",
  "serde",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-util",

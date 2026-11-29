@@ -17,6 +17,7 @@ hmac = "0.12"
 netstack-smoltcp = "0.2.5"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+socket2 = "0.6"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"

@@ -87,6 +87,14 @@ cargo run -p loach-client -- config/client.toml
 > TUN 会被直接丢弃，导致域名解析要等完超时重试（表现为 `ping 域名`、浏览器启动
 > 特别慢）。也可以用 `route.exclude` 手动指定其他需要直连的网段。
 
+# ICMP（ping）支持
+客户端会拦截发往 TUN 的 ICMP Echo Request，通过隧道交给服务端，由服务端向真实目标发送 ICMP 请求并回传结果，因此 `ping` 反映的是「经代理链路」的真实可达性与 RTT。
+
+- 服务端需要能创建 ICMP socket：Linux 下通常依赖非特权 ping（`net.ipv4.ping_group_range` 覆盖服务端进程的 GID），否则需要以 root 或带 `CAP_NET_RAW` 运行；
+- 这是应用层转发，`ping` 显示的 TTL 为合成值（64），不代表真实跳数；
+- 目标不可达时表现为 ping 丢包，服务端 debug 日志会给出具体原因；
+- IPv6 ICMP 的协议与报文构造已支持，但需要 TUN 侧自行配置 IPv6 地址与路由。
+
 # 日志排查
 默认只输出 `info` 级别日志。时间戳使用系统本地时区（RFC 3339，含时区偏移）。
 排查“包在哪一步丢失/失败”时，用 `RUST_LOG` 打开 `debug`（每条连接的关键阶段），
@@ -127,6 +135,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] 服务端握手校验、连接目标主机与双向数据转发
 - [x] 客户端握手连接与本地流双向转发
 - [x] 客户端 TUN 虚拟网卡拦截（`tun` + `netstack-smoltcp`）
+- [x] ICMP Echo 拦截（`ping` 经服务端真实探测目标）
 - [x] Linux 自动路由安装与退出清理（含服务端地址防回环）
 - [ ] macOS / Windows 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use bytes::BytesMut;
 use loach_common::{
     crypto::Authenticator,
-    protocol::{Handshake, PROTOCOL_VERSION},
+    protocol::{Handshake, PROTOCOL_VERSION, TargetAddr},
 };
 use tokio::{net::TcpStream, time::timeout};
 use tracing::debug;
@@ -20,12 +20,8 @@ pub fn verify_handshake(handshake: &Handshake, authenticator: &Authenticator) ->
     authenticator.verify(&signed, &handshake.token)
 }
 
-/// 校验握手并向真实目标发起 TCP 连接。
-pub async fn open_upstream(
-    handshake: &Handshake,
-    authenticator: &Authenticator,
-    connect_timeout: Duration,
-) -> Result<TcpStream> {
+/// 校验握手版本与 token。
+pub fn authenticate(handshake: &Handshake, authenticator: &Authenticator) -> Result<()> {
     debug!(
         target = %handshake.target,
         version = handshake.version,
@@ -45,8 +41,12 @@ pub async fn open_upstream(
         bail!("handshake authentication failed for {}", handshake.target);
     }
     debug!(target = %handshake.target, "握手校验通过");
+    Ok(())
+}
 
-    let target = handshake.target.to_string();
+/// 向 TCP 目标发起连接。
+pub async fn connect_target(target: &TargetAddr, connect_timeout: Duration) -> Result<TcpStream> {
+    let target = target.to_string();
     debug!(
         %target,
         timeout_secs = connect_timeout.as_secs(),
@@ -61,6 +61,16 @@ pub async fn open_upstream(
         .context("failed to set TCP_NODELAY")?;
     debug!(%target, local = ?stream.local_addr().ok(), "目标主机连接成功");
     Ok(stream)
+}
+
+/// 校验握手并向真实目标发起 TCP 连接。
+pub async fn open_upstream(
+    handshake: &Handshake,
+    authenticator: &Authenticator,
+    connect_timeout: Duration,
+) -> Result<TcpStream> {
+    authenticate(handshake, authenticator)?;
+    connect_target(&handshake.target, connect_timeout).await
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use loach_common::{crypto::Authenticator, protocol::TargetAddr};
 use netstack_smoltcp::{StackBuilder, TcpListener};
-use tokio::task::JoinSet;
+use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
@@ -71,8 +71,26 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     }
 
     let (mut stack_sink, mut stack_stream) = stack.split();
+    let authenticator = Arc::new(
+        Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?,
+    );
 
-    // TUN -> netstack
+    // netstack 输出与 ICMP 回复共用同一个 TUN 写入通道。
+    let (tun_tx, mut tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(packet) = tun_rx.recv().await {
+            if let Err(error) = tun_sink.send(packet).await {
+                warn!(%error, "failed to write packet to TUN");
+                break;
+            }
+        }
+        debug!("TUN 写入任务结束");
+    });
+
+    // TUN -> netstack；ICMP Echo 请求改走隧道，由服务端发起真实 ping。
+    let icmp_server_addr = config.server.address.clone();
+    let icmp_authenticator = Arc::clone(&authenticator);
+    let icmp_tun_tx = tun_tx.clone();
     tokio::spawn(async move {
         let mut packets = 0u64;
         let mut dropped_non_tcp = 0u64;
@@ -87,6 +105,28 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                     if packets % 1024 == 0 {
                         debug!(packets, "TUN -> netstack 包计数");
                     }
+
+                    if let Some(request) = super::icmp::parse_echo_request(&packet) {
+                        trace!(
+                            source = %request.source,
+                            destination = %request.destination,
+                            "拦截 ICMP Echo 请求"
+                        );
+                        let server_addr = icmp_server_addr.clone();
+                        let authenticator = Arc::clone(&icmp_authenticator);
+                        let tun_tx = icmp_tun_tx.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) =
+                                super::icmp::forward(request, &server_addr, &authenticator, &tun_tx)
+                                    .await
+                            {
+                                let error = loach_common::error::format_chain(error.chain());
+                                debug!(%error, "ICMP 转发失败");
+                            }
+                        });
+                        continue;
+                    }
+
                     let protocol = ip_protocol(&packet);
                     if protocol != Some(TCP_PROTOCOL) {
                         dropped_non_tcp += 1;
@@ -94,10 +134,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                             debug!(
                                 ?protocol,
                                 len = packet.len(),
-                                "TUN 目前只代理 TCP，UDP/ICMP 等协议的包会被丢弃"
+                                "TUN 目前只代理 TCP 与 ICMP Echo，其他协议的包会被丢弃"
                             );
                         } else if dropped_non_tcp % 1024 == 0 {
-                            debug!(dropped_non_tcp, "非 TCP 包持续被丢弃");
+                            debug!(dropped_non_tcp, "非 TCP/ICMP 包持续被丢弃");
                         }
                     }
                     if let Err(error) = stack_sink.send(packet).await {
@@ -128,8 +168,8 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                     if packets % 1024 == 0 {
                         debug!(packets, "netstack -> TUN 包计数");
                     }
-                    if let Err(error) = tun_sink.send(packet).await {
-                        warn!(%error, "failed to write packet to TUN");
+                    if tun_tx.send(packet).is_err() {
+                        debug!("TUN 写入通道已关闭");
                         break;
                     }
                 }
@@ -141,10 +181,6 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         }
         debug!(packets, "netstack -> TUN 任务结束");
     });
-
-    let authenticator = Arc::new(
-        Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?,
-    );
 
     info!(server = %config.server.address, "流量拦截已启动");
     accept_connections(tcp_listener, config.server.address.clone(), authenticator).await

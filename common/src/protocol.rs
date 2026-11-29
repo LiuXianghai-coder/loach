@@ -23,7 +23,7 @@
 
 use std::{
     fmt,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
 };
 
@@ -49,6 +49,8 @@ const TAG_CLOSE: u8 = 0x03;
 const ADDR_IPV4: u8 = 0x01;
 const ADDR_IPV6: u8 = 0x02;
 const ADDR_DOMAIN: u8 = 0x03;
+const ADDR_ICMPV4: u8 = 0x04;
+const ADDR_ICMPV6: u8 = 0x05;
 
 /// 代理目标地址。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -59,14 +61,17 @@ pub enum TargetAddr {
     Ipv6(Ipv6Addr, u16),
     /// 域名与端口，由服务端负责解析。
     Domain { host: String, port: u16 },
+    /// ICMP Echo 目标（只有 IP，没有端口）。
+    Icmp(IpAddr),
 }
 
 impl TargetAddr {
-    /// 返回目标端口。
+    /// 返回目标端口；ICMP 目标没有端口，返回 0。
     pub fn port(&self) -> u16 {
         match self {
             TargetAddr::Ipv4(_, port) | TargetAddr::Ipv6(_, port) => *port,
             TargetAddr::Domain { port, .. } => *port,
+            TargetAddr::Icmp(_) => 0,
         }
     }
 
@@ -96,6 +101,16 @@ impl TargetAddr {
                 dst.put_slice(host.as_bytes());
                 dst.put_u16(*port);
             }
+            TargetAddr::Icmp(ip) => match ip {
+                IpAddr::V4(ip) => {
+                    dst.put_u8(ADDR_ICMPV4);
+                    dst.put_slice(&ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    dst.put_u8(ADDR_ICMPV6);
+                    dst.put_slice(&ip.octets());
+                }
+            },
         }
         Ok(())
     }
@@ -129,6 +144,14 @@ impl TargetAddr {
                 validate_port(port)?;
                 Ok(TargetAddr::Domain { host, port })
             }
+            ADDR_ICMPV4 => {
+                let octets = take_array::<4>(src)?;
+                Ok(TargetAddr::Icmp(IpAddr::V4(Ipv4Addr::from(octets))))
+            }
+            ADDR_ICMPV6 => {
+                let octets = take_array::<16>(src)?;
+                Ok(TargetAddr::Icmp(IpAddr::V6(Ipv6Addr::from(octets))))
+            }
             other => Err(ProtocolError::UnknownAddressType(other)),
         }
     }
@@ -147,6 +170,17 @@ impl FromStr for TargetAddr {
     type Err = ProtocolError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if let Some(rest) = value.strip_prefix("icmp://") {
+            let rest = rest
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+                .unwrap_or(rest);
+            let ip = rest
+                .parse::<IpAddr>()
+                .map_err(|_| ProtocolError::InvalidAddress(value.to_owned()))?;
+            return Ok(TargetAddr::Icmp(ip));
+        }
+
         if let Ok(addr) = value.parse::<SocketAddr>() {
             return Ok(TargetAddr::from(addr));
         }
@@ -175,6 +209,10 @@ impl fmt::Display for TargetAddr {
             TargetAddr::Ipv4(ip, port) => write!(f, "{ip}:{port}"),
             TargetAddr::Ipv6(ip, port) => write!(f, "[{ip}]:{port}"),
             TargetAddr::Domain { host, port } => write!(f, "{host}:{port}"),
+            TargetAddr::Icmp(ip) => match ip {
+                IpAddr::V4(ip) => write!(f, "icmp://{ip}"),
+                IpAddr::V6(ip) => write!(f, "icmp://[{ip}]"),
+            },
         }
     }
 }
@@ -386,6 +424,35 @@ mod tests {
             port: 443,
         };
         assert_eq!(decode_target(&target), target);
+    }
+
+    #[test]
+    fn icmp_target_roundtrip() {
+        let target = TargetAddr::Icmp("93.184.216.34".parse().unwrap());
+        assert_eq!(decode_target(&target), target);
+        let target = TargetAddr::Icmp("2001:db8::1".parse().unwrap());
+        assert_eq!(decode_target(&target), target);
+    }
+
+    #[test]
+    fn parses_and_formats_icmp_targets() {
+        assert_eq!(
+            "icmp://93.184.216.34".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Icmp("93.184.216.34".parse().unwrap())
+        );
+        assert_eq!(
+            "icmp://[2001:db8::1]".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Icmp("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(
+            TargetAddr::Icmp("93.184.216.34".parse().unwrap()).to_string(),
+            "icmp://93.184.216.34"
+        );
+        assert_eq!(
+            TargetAddr::Icmp("2001:db8::1".parse().unwrap()).to_string(),
+            "icmp://[2001:db8::1]"
+        );
+        assert_eq!(TargetAddr::Icmp("8.8.8.8".parse().unwrap()).port(), 0);
     }
 
     #[test]

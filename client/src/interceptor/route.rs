@@ -4,23 +4,30 @@
 //! 由于客户端会按连接向服务端发起 TCP 连接，默认路由场景下必须先把
 //! 服务端地址用一条更具体的路由排除在 TUN 之外，否则会形成流量回环。
 //!
-//! 自动路由目前仅在 Linux 上实现（通过 `ip` 命令）；其他平台只给出提示。
+//! 自动路由在 Linux（`ip` 命令）与 Windows（PowerShell 的 `NetRoute`
+//! cmdlets）上实现，其他平台只给出提示。
+//!
+//! Windows 下路由通过 `New-NetRoute` 写入 ActiveStore（不会持久化到注册表），
+//! 度量固定为 0 以优先于物理默认路由；退出时按「前缀 + 接口 + 下一跳」删除
+//! 本次添加的路由。
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::config::ClientConfig;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "linux")]
+use tracing::error;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use tracing::warn;
-#[cfg(target_os = "linux")]
-use tracing::{debug, error, info, warn};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use tracing::{debug, info, warn};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use anyhow::{Context, Result, bail};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::config::{DnsMode, parse_cidr};
 
 /// 本程序安装路由时使用的 RTPROTO 编号。
@@ -39,7 +46,12 @@ pub(super) struct RouteGuard {
     runner: Box<dyn RouteRunner>,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub(super) struct RouteGuard {
+    routes: Vec<WindowsRoute>,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(super) struct RouteGuard;
 
 #[cfg(target_os = "linux")]
@@ -48,14 +60,14 @@ struct RouteEntry {
     family: Family,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
     V4,
     V6,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 impl Family {
     fn of_cidr(cidr: &str) -> Self {
         if cidr.contains(':') {
@@ -65,7 +77,6 @@ impl Family {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn of_ip(ip: IpAddr) -> Self {
         if ip.is_ipv6() { Family::V6 } else { Family::V4 }
     }
@@ -84,13 +95,18 @@ pub(super) fn install(
         install_linux(config, device_name, server_addrs)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        install_windows(config, device_name, server_addrs)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         if !config.route.cidrs.is_empty() {
             warn!(
                 device = %device_name,
                 routes = ?config.route.cidrs,
-                "自动路由目前仅支持 Linux，请手动将上述网段路由到 TUN 设备，\
+                "自动路由目前仅支持 Linux 与 Windows，请手动将上述网段路由到 TUN 设备，\
                  并确保服务端地址不经过 TUN（否则会形成流量回环）"
             );
         }
@@ -176,6 +192,9 @@ fn install_linux(config: &ClientConfig, device_name: &str, server_addrs: &[IpAdd
     // 4. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
     for cidr in &config.route.cidrs {
         for route in expand_default_route(cidr) {
+            let Some(route) = normalized_cidr(&route) else {
+                continue;
+            };
             if is_route_excluded(&route, &config.route.exclude) {
                 debug!(route = %route, "该网段已在 exclude 中，跳过 TUN 路由");
                 continue;
@@ -302,7 +321,7 @@ fn install_dns_capture_routes(guard: &mut RouteGuard, server_addrs: &[IpAddr]) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn is_link_local(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(ip) => ip.is_link_local(),
@@ -310,7 +329,7 @@ fn is_link_local(addr: IpAddr) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn host_prefix(addr: IpAddr) -> String {
     match addr {
         IpAddr::V4(_) => format!("{addr}/32"),
@@ -328,7 +347,7 @@ fn dns_servers_to_bypass(cidrs: &[String]) -> Vec<IpAddr> {
 }
 
 /// 判断地址是否会落进 `route.cidrs`（即会被送进 TUN）。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn is_covered_by(cidrs: &[String], addr: IpAddr) -> bool {
     cidrs.iter().any(|cidr| match parse_cidr(cidr) {
         Ok((network, prefix)) => cidr_contains(network, prefix, addr),
@@ -337,7 +356,7 @@ fn is_covered_by(cidrs: &[String], addr: IpAddr) -> bool {
 }
 
 /// 判断网段 `inner` 是否被 `outer` 完全覆盖。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn cidr_covers(outer: IpAddr, outer_prefix: u8, inner: IpAddr, inner_prefix: u8) -> bool {
     if outer.is_ipv4() != inner.is_ipv4() || outer_prefix > inner_prefix {
         return false;
@@ -356,7 +375,7 @@ fn cidr_covers(outer: IpAddr, outer_prefix: u8, inner: IpAddr, inner_prefix: u8)
 }
 
 /// 判断两个网段是否有交集。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn cidr_overlaps(a: IpAddr, a_prefix: u8, b: IpAddr, b_prefix: u8) -> bool {
     if a.is_ipv4() != b.is_ipv4() {
         return false;
@@ -369,7 +388,7 @@ fn cidr_overlaps(a: IpAddr, a_prefix: u8, b: IpAddr, b_prefix: u8) -> bool {
 }
 
 /// 判断某条 TUN 路由是否已被 `route.exclude` 完整覆盖。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn is_route_excluded(route: &str, excludes: &[String]) -> bool {
     let Ok((network, prefix)) = parse_cidr(route) else {
         return false;
@@ -683,7 +702,7 @@ fn route_args(
 }
 
 /// 将默认路由拆成两条 /1 路由，避免覆盖系统原有的默认路由。
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn expand_default_route(cidr: &str) -> Vec<String> {
     match cidr {
         "0.0.0.0/0" => vec!["0.0.0.0/1".to_owned(), "128.0.0.0/1".to_owned()],
@@ -692,7 +711,24 @@ fn expand_default_route(cidr: &str) -> Vec<String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+/// 把 CIDR 规范化为网络地址形式（例如 `10.1.2.3/8` → `10.0.0.0/8`）。
+///
+/// Windows 的 `New-NetRoute -DestinationPrefix` 要求主机位为 0。
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn normalized_cidr(value: &str) -> Option<String> {
+    let (address, prefix) = parse_cidr(value).ok()?;
+    let network = match address {
+        IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from(
+            u32::from(ip) & u32::from(ipv4_netmask(prefix)),
+        )),
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(
+            u128::from(ip) & u128::from(ipv6_netmask(prefix)),
+        )),
+    };
+    Some(format!("{network}/{prefix}"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn cidr_contains(network: IpAddr, prefix: u8, address: IpAddr) -> bool {
     match (network, address) {
         (IpAddr::V4(network), IpAddr::V4(address)) => {
@@ -727,6 +763,501 @@ pub(super) fn ipv6_netmask(prefix: u8) -> Ipv6Addr {
     Ipv6Addr::from(bits)
 }
 
+// ===== Windows =====
+
+/// 一条由本程序添加的 Windows 路由。
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsRoute {
+    family: Family,
+    prefix: String,
+    interface_index: u32,
+    next_hop: IpAddr,
+}
+
+/// `Find-NetRoute` 查到的下一跳信息。
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WindowsNextHop {
+    interface_index: u32,
+    next_hop: IpAddr,
+}
+
+/// PowerShell 公共前缀。
+///
+/// 输出重定向时 Windows PowerShell 默认使用 OEM 代码页，这里强制 UTF-8，
+/// 避免中文错误信息变成乱码；`ErrorActionPreference = Stop` 保证失败时
+/// 返回非零退出码。
+#[cfg(target_os = "windows")]
+const POWERSHELL_PREAMBLE: &str = "$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+     $ErrorActionPreference = 'Stop'; ";
+
+#[cfg(target_os = "windows")]
+struct PowerShellOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+#[cfg(target_os = "windows")]
+fn powershell(script: &str, vars: &[(&str, String)]) -> Result<PowerShellOutput> {
+    let script = format!("{POWERSHELL_PREAMBLE}{script}");
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    for (name, value) in vars {
+        command.env(name, value);
+    }
+    let output = command.output().context("failed to run powershell.exe")?;
+    Ok(PowerShellOutput {
+        success: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn powershell_checked(script: &str, vars: &[(&str, String)], action: &str) -> Result<String> {
+    let output = powershell(script, vars)?;
+    if !output.success {
+        if output.stderr.is_empty() {
+            bail!("{action} failed without output");
+        }
+        bail!("{action} failed: {}", output.stderr);
+    }
+    Ok(output.stdout)
+}
+
+#[cfg(target_os = "windows")]
+fn family_name(family: Family) -> &'static str {
+    match family {
+        Family::V4 => "IPv4",
+        Family::V6 => "IPv6",
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn on_link(family: Family) -> IpAddr {
+    match family {
+        Family::V4 => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        Family::V6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+/// 解析 TUN 网卡别名对应的接口索引。
+#[cfg(target_os = "windows")]
+fn windows_adapter_index(name: &str) -> Result<u32> {
+    let output = powershell_checked(
+        r#"(Get-NetAdapter -ErrorAction Stop | Where-Object { $_.Name -eq $env:LOACH_ADAPTER } | Select-Object -First 1).ifIndex"#,
+        &[("LOACH_ADAPTER", name.to_owned())],
+        "Get-NetAdapter",
+    )?;
+    output
+        .trim()
+        .parse::<u32>()
+        .with_context(|| format!("invalid ifIndex for adapter `{name}`"))
+}
+
+/// 查询到达指定地址当前使用的接口与下一跳。
+#[cfg(target_os = "windows")]
+fn windows_find_route(address: IpAddr) -> Result<WindowsNextHop> {
+    let output = powershell_checked(
+        r#"
+$route = Find-NetRoute -RemoteIPAddress $env:LOACH_ADDRESS -ErrorAction Stop |
+    Where-Object { $_.DestinationPrefix -ne $null } |
+    Select-Object -First 1
+if ($null -eq $route) { throw "no route to $env:LOACH_ADDRESS" }
+"{0}`t{1}" -f $route.InterfaceIndex, $route.NextHop
+"#,
+        &[("LOACH_ADDRESS", address.to_string())],
+        "Find-NetRoute",
+    )?;
+    parse_route_lookup(&output, Family::of_ip(address))
+}
+
+/// 解析 `Find-NetRoute` 输出的 `接口索引<TAB>下一跳`。
+#[cfg(target_os = "windows")]
+fn parse_route_lookup(output: &str, family: Family) -> Result<WindowsNextHop> {
+    let line = output
+        .lines()
+        .find(|line| line.contains('\t'))
+        .context("empty Find-NetRoute output")?;
+    let (index, next_hop) = line
+        .split_once('\t')
+        .context("invalid Find-NetRoute output")?;
+    let interface_index = index
+        .trim()
+        .parse::<u32>()
+        .context("invalid interface index from Find-NetRoute")?;
+    let next_hop = next_hop.trim();
+    let next_hop = if next_hop.is_empty() {
+        on_link(family)
+    } else {
+        next_hop
+            .parse::<IpAddr>()
+            .with_context(|| format!("invalid next hop `{next_hop}` from Find-NetRoute"))?
+    };
+    Ok(WindowsNextHop {
+        interface_index,
+        next_hop,
+    })
+}
+
+/// 读取系统中配置的 IPv4 DNS 服务器。
+#[cfg(target_os = "windows")]
+fn windows_dns_servers() -> Vec<IpAddr> {
+    let output = match powershell_checked(
+        r#"(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses"#,
+        &[],
+        "Get-DnsClientServerAddress",
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            debug!(%error, "读取 Windows DNS 配置失败");
+            return Vec::new();
+        }
+    };
+
+    let mut servers = Vec::new();
+    for line in output.lines() {
+        if let Ok(addr) = line.trim().parse::<IpAddr>() {
+            if addr.is_loopback() || addr.is_unspecified() || is_link_local(addr) {
+                continue;
+            }
+            if !servers.contains(&addr) {
+                servers.push(addr);
+            }
+        }
+    }
+    servers
+}
+
+/// 本机回环接口的接口索引，用于识别“已经是本机路由”的地址。
+#[cfg(target_os = "windows")]
+fn windows_loopback_index() -> Option<u32> {
+    let output = powershell_checked(
+        r#"(Get-NetIPAddress -IPAddress 127.0.0.1 -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1).InterfaceIndex"#,
+        &[],
+        "Get-NetIPAddress",
+    )
+    .ok()?;
+    output.trim().parse::<u32>().ok()
+}
+
+#[cfg(target_os = "windows")]
+fn route_vars(route: &WindowsRoute) -> Vec<(&'static str, String)> {
+    vec![
+        ("LOACH_PREFIX", route.prefix.clone()),
+        ("LOACH_INDEX", route.interface_index.to_string()),
+        ("LOACH_NEXTHOP", route.next_hop.to_string()),
+        ("LOACH_FAMILY", family_name(route.family).to_owned()),
+    ]
+}
+
+#[cfg(target_os = "windows")]
+fn windows_route_exists(route: &WindowsRoute) -> Result<bool> {
+    let output = powershell_checked(
+        r#"
+$routes = @(Get-NetRoute -DestinationPrefix $env:LOACH_PREFIX -InterfaceIndex $env:LOACH_INDEX -NextHop $env:LOACH_NEXTHOP -AddressFamily $env:LOACH_FAMILY -ErrorAction SilentlyContinue)
+if ($routes.Count -gt 0) { 'yes' } else { 'no' }
+"#,
+        &route_vars(route),
+        "Get-NetRoute",
+    )?;
+    Ok(output.trim() == "yes")
+}
+
+#[cfg(target_os = "windows")]
+fn windows_add_route(route: &WindowsRoute) -> Result<()> {
+    powershell_checked(
+        r#"New-NetRoute -DestinationPrefix $env:LOACH_PREFIX -InterfaceIndex $env:LOACH_INDEX -NextHop $env:LOACH_NEXTHOP -AddressFamily $env:LOACH_FAMILY -RouteMetric 0 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null"#,
+        &route_vars(route),
+        "New-NetRoute",
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_remove_route(route: &WindowsRoute) -> Result<()> {
+    powershell_checked(
+        r#"Remove-NetRoute -DestinationPrefix $env:LOACH_PREFIX -InterfaceIndex $env:LOACH_INDEX -NextHop $env:LOACH_NEXTHOP -AddressFamily $env:LOACH_FAMILY -PolicyStore ActiveStore -Confirm:$false -ErrorAction Stop | Out-Null"#,
+        &route_vars(route),
+        "Remove-NetRoute",
+    )?;
+    Ok(())
+}
+
+/// 一次清理某个接口上一批前缀对应的遗留路由。
+#[cfg(target_os = "windows")]
+fn windows_remove_prefixes(interface_index: u32, prefixes: &[String]) {
+    if prefixes.is_empty() {
+        return;
+    }
+    let vars = [
+        ("LOACH_INDEX", interface_index.to_string()),
+        ("LOACH_PREFIXES", prefixes.join(",")),
+    ];
+    let script = r#"
+$env:LOACH_PREFIXES -split ',' | ForEach-Object {
+    $family = if ($_ -match ':') { 'IPv6' } else { 'IPv4' }
+    Get-NetRoute -InterfaceIndex $env:LOACH_INDEX -DestinationPrefix $_ -AddressFamily $family -ErrorAction SilentlyContinue |
+        Remove-NetRoute -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue
+}
+"#;
+    if let Err(error) = powershell(script, &vars) {
+        debug!(%error, "清理遗留 Windows 路由失败");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn dedup_preserving_order(values: Vec<String>) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::new();
+    for value in values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    unique
+}
+
+#[cfg(target_os = "windows")]
+impl RouteGuard {
+    fn new() -> Self {
+        Self { routes: Vec::new() }
+    }
+
+    fn add(&mut self, route: WindowsRoute) {
+        match windows_route_exists(&route) {
+            Ok(true) => {
+                debug!(
+                    prefix = %route.prefix,
+                    next_hop = %route.next_hop,
+                    "路由已存在，复用"
+                );
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => debug!(
+                prefix = %route.prefix,
+                %error,
+                "无法查询现有路由，直接添加"
+            ),
+        }
+
+        match windows_add_route(&route) {
+            Ok(()) => {
+                debug!(
+                    prefix = %route.prefix,
+                    next_hop = %route.next_hop,
+                    interface_index = route.interface_index,
+                    "已添加 Windows 路由"
+                );
+                self.routes.push(route);
+            }
+            Err(error) => warn!(
+                prefix = %route.prefix,
+                next_hop = %route.next_hop,
+                interface_index = route.interface_index,
+                %error,
+                "添加 Windows 路由失败（请以管理员身份运行）"
+            ),
+        }
+    }
+
+    fn add_tun(&mut self, prefix: String, family: Family, interface_index: u32) {
+        let next_hop = on_link(family);
+        self.add(WindowsRoute {
+            family,
+            prefix,
+            interface_index,
+            next_hop,
+        });
+    }
+
+    fn add_bypass(&mut self, prefix: String, family: Family, next: WindowsNextHop) {
+        self.add(WindowsRoute {
+            family,
+            prefix,
+            interface_index: next.interface_index,
+            next_hop: next.next_hop,
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RouteGuard {
+    fn drop(&mut self) {
+        for route in self.routes.iter().rev() {
+            match windows_remove_route(route) {
+                Ok(()) => debug!(prefix = %route.prefix, "已删除 Windows 路由"),
+                Err(error) => warn!(prefix = %route.prefix, %error, "删除 Windows 路由失败"),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows(
+    config: &ClientConfig,
+    device_name: &str,
+    server_addrs: &[IpAddr],
+) -> RouteGuard {
+    let mut guard = RouteGuard::new();
+
+    if config.route.cidrs.is_empty() {
+        debug!("route.cidrs 为空，跳过自动路由");
+        return guard;
+    }
+
+    let tun_index = match windows_adapter_index(device_name) {
+        Ok(index) => index,
+        Err(error) => {
+            warn!(
+                device = %device_name,
+                %error,
+                "无法找到 TUN 网卡，跳过自动路由（请确认以管理员身份运行）"
+            );
+            return guard;
+        }
+    };
+
+    let loopback_index = windows_loopback_index();
+    let dns_servers = windows_dns_servers();
+
+    // 上次异常退出可能留下本次要安装的路由；按「接口 + 前缀」清理，
+    // 只动 TUN 网卡上的路由，不影响物理网卡的配置。
+    let mut stale_prefixes = vec![
+        "0.0.0.0/0".to_owned(),
+        "0.0.0.0/1".to_owned(),
+        "128.0.0.0/1".to_owned(),
+        "::/0".to_owned(),
+        "::/1".to_owned(),
+        "8000::/1".to_owned(),
+    ];
+    for cidr in &config.route.cidrs {
+        stale_prefixes.extend(expand_default_route(cidr));
+    }
+    for addr in &dns_servers {
+        stale_prefixes.push(host_prefix(*addr));
+    }
+    windows_remove_prefixes(tun_index, &dedup_preserving_order(stale_prefixes));
+
+    // 1. exclude 网段：用更具体的路由排除在 TUN 之外。
+    for cidr in &config.route.exclude {
+        let (network, prefix_len) = match parse_cidr(cidr) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                warn!(%cidr, %error, "忽略无效的 exclude 网段");
+                continue;
+            }
+        };
+        let overlaps = config
+            .route
+            .cidrs
+            .iter()
+            .any(|proxy| match parse_cidr(proxy) {
+                Ok((proxy_network, proxy_prefix)) => {
+                    cidr_overlaps(proxy_network, proxy_prefix, network, prefix_len)
+                }
+                Err(_) => false,
+            });
+        if !overlaps {
+            debug!(%cidr, "exclude 网段与代理网段无交集，跳过");
+            continue;
+        }
+        let Some(prefix) = normalized_cidr(cidr) else {
+            continue;
+        };
+        match windows_find_route(network) {
+            Ok(next) if loopback_index == Some(next.interface_index) => {
+                debug!(%cidr, "exclude 网段属于本机路由，无需添加绕过路由");
+            }
+            Ok(next) => guard.add_bypass(prefix, Family::of_ip(network), next),
+            Err(error) => warn!(%cidr, %error, "无法查询 exclude 网段路由，跳过"),
+        }
+    }
+
+    // 2. 服务端地址防回环：只处理会被代理网段覆盖的地址。
+    let mut covered_server_addrs: Vec<IpAddr> = Vec::new();
+    for addr in server_addrs {
+        if !covered_server_addrs.contains(addr) && is_covered_by(&config.route.cidrs, *addr) {
+            covered_server_addrs.push(*addr);
+        }
+    }
+    for addr in &covered_server_addrs {
+        match windows_find_route(*addr) {
+            Ok(next) if loopback_index == Some(next.interface_index) => {
+                warn!(
+                    %addr,
+                    "服务端与本机在同一台机器上：服务端自身的出站连接也会经过 TUN \
+                     路由，访问外部目标时会形成流量回环。建议将服务端部署在其他主机上"
+                );
+            }
+            Ok(next) => guard.add_bypass(host_prefix(*addr), Family::of_ip(*addr), next),
+            Err(error) => {
+                warn!(
+                    %addr,
+                    %error,
+                    "无法查询服务端当前路由，跳过自动路由以避免流量回环"
+                );
+                return guard;
+            }
+        }
+    }
+
+    // 3. DNS 解析位置。
+    match config.dns.mode {
+        DnsMode::Client => {
+            for addr in &dns_servers {
+                if covered_server_addrs.contains(addr) || !is_covered_by(&config.route.cidrs, *addr)
+                {
+                    continue;
+                }
+                match windows_find_route(*addr) {
+                    Ok(next) if loopback_index == Some(next.interface_index) => {
+                        debug!(%addr, "DNS 服务器是本机地址，无需添加绕过路由");
+                    }
+                    Ok(next) => guard.add_bypass(host_prefix(*addr), Family::of_ip(*addr), next),
+                    Err(error) => debug!(%addr, %error, "无法查询 DNS 服务器路由，跳过绕过"),
+                }
+            }
+        }
+        DnsMode::Server => {
+            for addr in &dns_servers {
+                if covered_server_addrs.contains(addr) {
+                    debug!(%addr, "DNS 服务器与服务端同地址，保留服务端排除路由");
+                    continue;
+                }
+                if addr.is_ipv6() {
+                    debug!(%addr, "跳过 IPv6 DNS 服务器（TUN 目前只代理 IPv4）");
+                    continue;
+                }
+                guard.add_tun(host_prefix(*addr), Family::V4, tun_index);
+            }
+        }
+    }
+
+    // 4. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
+    for cidr in &config.route.cidrs {
+        for route in expand_default_route(cidr) {
+            let Some(prefix) = normalized_cidr(&route) else {
+                continue;
+            };
+            if is_route_excluded(&prefix, &config.route.exclude) {
+                debug!(%prefix, "该网段已在 exclude 中，跳过 TUN 路由");
+                continue;
+            }
+            guard.add_tun(prefix, Family::of_cidr(&route), tun_index);
+        }
+    }
+
+    info!(
+        device = %device_name,
+        count = guard.routes.len(),
+        "已安装 TUN 路由"
+    );
+    guard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,6 +1272,63 @@ mod tests {
         assert_eq!(ipv4_netmask(32), Ipv4Addr::new(255, 255, 255, 255));
         assert_eq!(ipv6_netmask(0), Ipv6Addr::UNSPECIFIED);
         assert_eq!(ipv6_netmask(128), Ipv6Addr::from(u128::MAX));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn normalizes_cidrs_to_network_addresses() {
+        assert_eq!(normalized_cidr("10.1.2.3/8").as_deref(), Some("10.0.0.0/8"));
+        assert_eq!(
+            normalized_cidr("192.168.1.5/24").as_deref(),
+            Some("192.168.1.0/24")
+        );
+        assert_eq!(
+            normalized_cidr("2001:db8::1/32").as_deref(),
+            Some("2001:db8::/32")
+        );
+        assert_eq!(normalized_cidr("not-a-cidr"), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parses_find_route_output() {
+        let route = parse_route_lookup("9\t172.17.178.11", Family::V4).unwrap();
+        assert_eq!(route.interface_index, 9);
+        assert_eq!(route.next_hop, "172.17.178.11".parse::<IpAddr>().unwrap());
+
+        let on_link = parse_route_lookup("67\t0.0.0.0", Family::V4).unwrap();
+        assert_eq!(on_link.next_hop, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        let empty_next_hop = parse_route_lookup("67\t", Family::V6).unwrap();
+        assert_eq!(empty_next_hop.next_hop, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+        assert!(parse_route_lookup("", Family::V4).is_err());
+        assert!(parse_route_lookup("x\ty", Family::V4).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dedups_windows_prefixes_preserving_order() {
+        let values = vec!["a".to_owned(), "b".to_owned(), "a".to_owned()];
+        assert_eq!(
+            dedup_preserving_order(values),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+    }
+
+    /// 只读地验证 PowerShell 查询链路（不需要管理员权限）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_helpers_query_local_routes() {
+        let loopback = windows_loopback_index().expect("loopback interface should exist");
+        let route = windows_find_route("127.0.0.1".parse().unwrap()).unwrap();
+        assert_eq!(route.interface_index, loopback);
+        assert_eq!(route.next_hop, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        // loach0 只有在客户端创建过适配器后才存在；不存在时跳过。
+        if let Ok(index) = windows_adapter_index("loach0") {
+            assert!(index > 0);
+        }
     }
 
     #[cfg(target_os = "linux")]

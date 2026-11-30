@@ -7,7 +7,7 @@ address = "127.0.0.1:8443"
 token = "change-me"
 
 [tun]
-# TUN 虚拟网卡名称（Windows 下由系统分配，可忽略）
+# TUN 虚拟网卡名称（Windows 下同时作为 Wintun 适配器名称）
 name = "loach0"
 # 虚拟网卡 MTU，最小 1280
 mtu = 1500

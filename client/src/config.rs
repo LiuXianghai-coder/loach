@@ -1,10 +1,10 @@
 //! 客户端配置解析与校验。
 
-use std::{fs, net::IpAddr, path::Path, str::FromStr};
-use std::fmt::{Display, Formatter};
 use anyhow::{Context, Result, bail};
 use loach_common::protocol::TargetAddr;
 use serde::Deserialize;
+use std::fmt::{Display, Formatter};
+use std::{fs, net::IpAddr, path::Path, str::FromStr};
 
 /// TUN 网卡允许的最小 MTU（IPv6 要求）。
 pub const MIN_TUN_MTU: u16 = 1280;
@@ -77,7 +77,7 @@ impl Display for ClientServerConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TunConfig {
-    /// 虚拟网卡名称，Windows 下由系统分配，可忽略。
+    /// 虚拟网卡名称；Windows 下同时作为 Wintun 适配器名称。
     #[serde(default = "default_tun_name")]
     pub name: String,
     /// 虚拟网卡 MTU。

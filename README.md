@@ -26,7 +26,7 @@ loach/
 │       ├── config.rs           # 客户端配置解析与校验
 │       ├── interceptor/        # 流量拦截层
 │       │   ├── mod.rs
-│       │   ├── route.rs        # Linux TUN 路由安装/清理（含服务端地址防回环）
+│       │   ├── route.rs        # Linux/Windows TUN 路由安装/清理（含服务端地址防回环）
 │       │   ├── tun.rs          # (方案A) TUN 设备读写与用户态协议栈转换
 │       │   ├── icmp.rs         # ICMP Echo 拦截与转发
 │       │   ├── dns.rs          # DNS 查询拦截与服务端解析
@@ -79,8 +79,14 @@ cargo run -p loach-client -- config/client.toml
 
 > 客户端需要创建 TUN 虚拟网卡并修改系统路由，Linux 下请使用 root 运行
 > （`cargo build -p loach-client` 后 `sudo ./target/debug/loach-client config/client.toml`），
-> macOS / Windows 下请以管理员身份运行。Linux 会自动安装并清理 `route.cidrs` 对应的路由；
-> 其他平台目前需要手动配置路由（并确保服务端地址不经过 TUN，否则会形成流量回环）。
+> Windows 下请以管理员身份运行（需要能与 `loach-client.exe` 同目录的 `wintun.dll`）。
+> Linux 与 Windows 都会自动安装并清理 `route.cidrs` 对应的路由；macOS 目前需要
+> 手动配置路由（并确保服务端地址不经过 TUN，否则会形成流量回环）。
+>
+> Windows 下自动路由通过 PowerShell 的 `NetRoute` cmdlets 完成：路由写入
+> `ActiveStore`（不会持久化到注册表），度量固定为 0 以优先于物理默认路由；
+> 启动时会先清理 TUN 网卡上遗留的默认路由，退出时按「前缀 + 接口 + 下一跳」
+> 删除本次添加的路由。因此客户端必须以管理员身份运行，否则添加路由会失败。
 >
 > Linux 下客户端安装的路由带有专用协议号（`proto 66`），启动时会先按协议号清理
 > 上一次异常退出（例如 `kill -9`、崩溃）残留的路由，再以幂等方式安装本次需要的
@@ -130,6 +136,10 @@ filter_aaaa = true
 > `[wsl2]` 和 `dnsTunneling=false`，或在 `/etc/wsl.conf` 中设置
 > `[network] generateResolvConf=false` 后把 `/etc/resolv.conf` 指向外部 DNS
 > （例如 `nameserver 8.8.8.8`），让 DNS 查询作为真实报文进入 TUN。
+
+> Windows 下如果启用了 DNS over HTTPS（Windows 11 的「加密 DNS」或浏览器自带的
+> DoH），这部分查询是加密的 TCP/443 流量，客户端无法按 DNS 报文拦截，只会作为
+> 普通 TCP 连接代理，`dns.mode = "server"` 对它们不生效。
 
 `filter_aaaa = true` 时，客户端对 AAAA 查询不再请求服务端，而是直接返回
 `NOERROR`/无记录的应答；`getaddrinfo`、`ping`、浏览器等会自然使用 A 记录。
@@ -223,7 +233,8 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] 服务端 DNS 模式下的 AAAA 过滤（临时规避 IPv6 未代理，便于后续扩展）
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
 - [x] 服务端识别并忽略非隧道流量（端口扫描、HTTP/TLS 误连）
-- [ ] macOS / Windows 自动路由
+- [x] Windows 自动路由（PowerShell `NetRoute`，含服务端与 DNS 排除）
+- [ ] macOS 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
 - [ ] TLS 传输加密与 yamux 多路复用
 - [ ] 握手 token 加入时间戳 / nonce 防重放

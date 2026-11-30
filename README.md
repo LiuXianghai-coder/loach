@@ -113,6 +113,16 @@ filter_aaaa = true
 自己的上游 DNS 解析并把原始响应返回，应用无感知。服务端的上游可通过
 `config/server.toml` 的 `[dns] upstream` 指定，缺省读取系统 `/etc/resolv.conf`。
 
+> 无论客户端应用查询的是哪个 DNS 服务器（例如 `nslookup www.google.com 8.8.8.8`），
+> `mode = "server"` 都只把查询内容经隧道送到服务端，由服务端使用 `[dns] upstream`
+> 指定的解析器重新解析，**不会**使用客户端原本查询的 DNS 服务器。因此解析结果可能
+> 与在服务端手动 `nslookup ... 8.8.8.8` 不同；需要一致时请把 `[dns] upstream` 设为
+> 同一个服务器。服务端 debug 日志会输出查询域名和解析出的 A/AAAA 地址，客户端
+> debug 日志会输出拦截到的域名与收到的地址，可直接核对是哪一侧的结果不一致。
+>
+> 另外，ICMP（`ping`）的目标地址来自客户端应用的解析结果，服务端只会向该地址
+> 发送 Echo 请求，不会重新解析域名。
+
 `filter_aaaa = true` 时，客户端对 AAAA 查询不再请求服务端，而是直接返回
 `NOERROR`/无记录的应答；`getaddrinfo`、`ping`、浏览器等会自然使用 A 记录。
 该选项仅在 `mode = "server"` 时生效，且只过滤 QTYPE=AAAA 的查询。
@@ -148,6 +158,8 @@ filter_aaaa = true
 客户端会拦截发往 TUN 的 ICMP Echo Request，通过隧道交给服务端，由服务端向真实目标发送 ICMP 请求并回传结果，因此 `ping` 反映的是「经代理链路」的真实可达性与 RTT。
 
 - 服务端需要能创建 ICMP socket：Linux 下通常依赖非特权 ping（`net.ipv4.ping_group_range` 覆盖服务端进程的 GID），否则需要以 root 或带 `CAP_NET_RAW` 运行；
+- `ping` 的目标地址由客户端解析得到（`dns.mode = "client"` 时为客户端本地 DNS）；
+  服务端只向该地址发送 Echo 请求。两侧 DNS 结果不同时，目标地址自然也会不同；
 - 这是应用层转发，`ping` 显示的 TTL 为合成值（64），不代表真实跳数；
 - 目标不可达时表现为 ping 丢包，服务端 debug 日志会给出具体原因；
 - IPv6 ICMP 的协议与报文构造已支持，但需要 TUN 侧自行配置 IPv6 地址与路由。

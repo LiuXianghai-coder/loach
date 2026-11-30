@@ -3,7 +3,13 @@
 //! 客户端用它判断哪些 DNS 服务器需要绕过 TUN；服务端用它选择
 //! 替客户端解析 DNS 时使用的上游服务器。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// DNS 报文头长度。
+const HEADER_LEN: usize = 12;
+/// DNS 记录类型：A / AAAA。
+const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
 
 /// 常见的 DNS 配置文件；systemd-resolved 的上游服务器单独记录在其中。
 const DNS_CONFIG_PATHS: &[&str] = &[
@@ -50,6 +56,118 @@ pub fn system_nameservers() -> Vec<IpAddr> {
     servers
 }
 
+/// 读取 DNS 报文第一个问题的域名（点分形式）。
+///
+/// 只用于日志排查：标签按 lossy UTF-8 解码，报文非法时返回 `None`。
+pub fn question_name(message: &[u8]) -> Option<String> {
+    if message.len() < HEADER_LEN {
+        return None;
+    }
+    if u16::from_be_bytes([message[4], message[5]]) == 0 {
+        return None;
+    }
+
+    let mut offset = HEADER_LEN;
+    let mut labels: Vec<String> = Vec::new();
+    loop {
+        let length = usize::from(*message.get(offset)?);
+        offset += 1;
+        if length == 0 {
+            break;
+        }
+        // 问题名不应使用压缩指针。
+        if length & 0xc0 != 0 {
+            return None;
+        }
+        let label = message.get(offset..offset + length)?;
+        labels.push(String::from_utf8_lossy(label).into_owned());
+        offset += length;
+        if labels.len() > 127 {
+            return None;
+        }
+    }
+
+    Some(if labels.is_empty() {
+        ".".to_owned()
+    } else {
+        labels.join(".")
+    })
+}
+
+/// 提取 DNS 响应中的 A / AAAA 地址，用于日志核对解析结果。
+pub fn answer_addresses(message: &[u8]) -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    if message.len() < HEADER_LEN {
+        return addresses;
+    }
+    let questions = u16::from_be_bytes([message[4], message[5]]);
+    let answers = u16::from_be_bytes([message[6], message[7]]);
+
+    let mut offset = HEADER_LEN;
+    for _ in 0..questions {
+        offset = match skip_name(message, offset) {
+            Some(end) => end,
+            None => return addresses,
+        };
+        offset = match offset.checked_add(4) {
+            Some(end) if end <= message.len() => end,
+            _ => return addresses,
+        };
+    }
+
+    for _ in 0..answers {
+        offset = match skip_name(message, offset) {
+            Some(end) => end,
+            None => break,
+        };
+        // TYPE(2) CLASS(2) TTL(4) RDLENGTH(2)
+        let Some(header) = message.get(offset..offset + 10) else {
+            break;
+        };
+        let record_type = u16::from_be_bytes([header[0], header[1]]);
+        let rdata_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
+        offset += 10;
+        let Some(rdata) = message.get(offset..offset.saturating_add(rdata_len)) else {
+            break;
+        };
+        match (record_type, rdata_len) {
+            (TYPE_A, 4) => addresses.push(IpAddr::V4(Ipv4Addr::new(
+                rdata[0], rdata[1], rdata[2], rdata[3],
+            ))),
+            (TYPE_AAAA, 16) => {
+                let octets: [u8; 16] = rdata.try_into().expect("length checked");
+                addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
+            }
+            _ => {}
+        }
+        offset += rdata_len;
+    }
+
+    addresses
+}
+
+/// 跳过一个（可能使用压缩指针的）DNS 名称，返回其后的偏移。
+fn skip_name(message: &[u8], mut offset: usize) -> Option<usize> {
+    loop {
+        let length = *message.get(offset)?;
+        match length & 0xc0 {
+            // 压缩指针固定占 2 字节。
+            0xc0 => {
+                message.get(offset + 1)?;
+                return Some(offset + 2);
+            }
+            0x00 if length == 0 => return Some(offset + 1),
+            0x00 => {
+                offset += 1 + usize::from(length);
+                if offset > message.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +189,73 @@ domain example.com
         ];
         assert_eq!(parse_nameservers(text), expected);
         assert!(parse_nameservers("nameserver\nnameserver not-an-ip\n").is_empty());
+    }
+
+    /// 构造包含问题区、A 与 AAAA 答案的响应，答案名使用压缩指针。
+    fn sample_response() -> Vec<u8> {
+        let mut message = vec![
+            0x12, 0x34, // ID
+            0x81, 0x80, // flags: QR + RD + RA
+            0x00, 0x01, // QDCOUNT
+            0x00, 0x02, // ANCOUNT
+            0x00, 0x00, // NSCOUNT
+            0x00, 0x00, // ARCOUNT
+        ];
+        for label in ["www", "google", "com"] {
+            message.push(label.len() as u8);
+            message.extend_from_slice(label.as_bytes());
+        }
+        message.push(0);
+        message.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // A IN
+
+        message.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+        message.extend_from_slice(&[0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]); // TTL 60, 4 bytes
+        message.extend_from_slice(&[142, 251, 1, 2]);
+
+        message.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01]);
+        message.extend_from_slice(&[0x00, 0x00, 0x00, 0x3c, 0x00, 0x10]); // TTL 60, 16 bytes
+        message.extend_from_slice(&"2001:db8::1".parse::<Ipv6Addr>().unwrap().octets());
+        message
+    }
+
+    #[test]
+    fn reads_question_name() {
+        assert_eq!(
+            question_name(&sample_response()).as_deref(),
+            Some("www.google.com")
+        );
+        assert_eq!(question_name(&[]), None);
+
+        // QDCOUNT 为 1，但问题区被截断。
+        let mut truncated = vec![0u8; HEADER_LEN];
+        truncated[5] = 1;
+        assert_eq!(question_name(&truncated), None);
+    }
+
+    #[test]
+    fn extracts_answer_addresses() {
+        assert_eq!(
+            answer_addresses(&sample_response()),
+            vec![
+                "142.251.1.2".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert!(answer_addresses(&[]).is_empty());
+
+        // 只有头部、没有任何问题与答案。
+        let mut empty = vec![0u8; HEADER_LEN];
+        empty[5] = 1;
+        empty[7] = 1;
+        assert!(answer_addresses(&empty).is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_name_encoding() {
+        let mut message = vec![0u8; HEADER_LEN];
+        message[5] = 1; // QDCOUNT = 1
+        message.push(0x40); // 保留的标签类型
+        assert_eq!(question_name(&message), None);
+        assert!(answer_addresses(&message).is_empty());
     }
 }

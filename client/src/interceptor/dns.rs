@@ -17,7 +17,7 @@ use loach_common::{
     protocol::{Message, TargetAddr},
 };
 use tokio::{sync::mpsc::UnboundedSender, time::timeout};
-use tracing::{debug, trace};
+use tracing::debug;
 
 use super::packet::ones_complement_sum;
 use crate::tunnel::Tunnel;
@@ -309,17 +309,24 @@ pub async fn forward(
     mtu: usize,
     filter_aaaa: bool,
 ) -> Result<()> {
+    let question = loach_common::dns::question_name(&query.payload)
+        .unwrap_or_else(|| "<invalid dns query>".to_owned());
     if filter_aaaa {
         if let Some(packet) = filtered_aaaa_packet(&query) {
             if packet.len() <= mtu {
                 tun_tx
                     .send(packet)
                     .context("failed to queue dns response")?;
-                debug!(server = %query.destination, "已过滤 AAAA 查询，返回空应答");
+                debug!(
+                    server = %query.destination,
+                    %question,
+                    "已过滤 AAAA 查询，返回空应答"
+                );
                 return Ok(());
             }
             debug!(
                 server = %query.destination,
+                %question,
                 len = packet.len(),
                 mtu,
                 "AAAA 空应答超过 TUN MTU，改为请求服务端"
@@ -330,6 +337,7 @@ pub async fn forward(
     debug!(
         server = %query.destination,
         port = query.destination_port,
+        %question,
         "拦截到 DNS 查询，交给服务端解析"
     );
     let tunnel = Tunnel::connect(server_addrs, TargetAddr::Dns, authenticator)
@@ -343,27 +351,47 @@ pub async fn forward(
         .context("failed to send dns query")?;
 
     match timeout(DNS_REPLY_TIMEOUT, framed.next()).await {
-        Ok(Some(Ok(Message::Data(response)))) => match build_response(&query, &response) {
-            Some(packet) if packet.len() <= mtu => {
-                tun_tx
-                    .send(packet)
-                    .context("failed to queue dns response")?;
-                trace!(server = %query.destination, "已向 TUN 写入 DNS 响应");
+        Ok(Some(Ok(Message::Data(response)))) => {
+            let answers = loach_common::dns::answer_addresses(&response);
+            match build_response(&query, &response) {
+                Some(packet) if packet.len() <= mtu => {
+                    tun_tx
+                        .send(packet)
+                        .context("failed to queue dns response")?;
+                    debug!(
+                        server = %query.destination,
+                        %question,
+                        ?answers,
+                        "已向 TUN 写入 DNS 响应"
+                    );
+                }
+                Some(packet) => debug!(
+                    server = %query.destination,
+                    %question,
+                    ?answers,
+                    len = packet.len(),
+                    mtu,
+                    "DNS 响应超过 TUN MTU，已丢弃"
+                ),
+                None => debug!(
+                    server = %query.destination,
+                    %question,
+                    ?answers,
+                    "服务端返回的 DNS 响应无效"
+                ),
             }
-            Some(packet) => debug!(
-                server = %query.destination,
-                len = packet.len(),
-                mtu,
-                "DNS 响应超过 TUN MTU，已丢弃"
-            ),
-            None => debug!(server = %query.destination, "服务端返回的 DNS 响应无效"),
-        },
-        Ok(Some(Ok(Message::Close))) | Ok(None) => {
-            debug!(server = %query.destination, "服务端未返回 DNS 响应")
         }
-        Ok(Some(Ok(other))) => debug!(server = %query.destination, ?other, "收到意外的 DNS 隧道帧"),
+        Ok(Some(Ok(Message::Close))) | Ok(None) => {
+            debug!(server = %query.destination, %question, "服务端未返回 DNS 响应")
+        }
+        Ok(Some(Ok(other))) => debug!(
+            server = %query.destination,
+            %question,
+            ?other,
+            "收到意外的 DNS 隧道帧"
+        ),
         Ok(Some(Err(error))) => return Err(error).context("failed to decode dns response"),
-        Err(_) => debug!(server = %query.destination, "等待 DNS 响应超时"),
+        Err(_) => debug!(server = %query.destination, %question, "等待 DNS 响应超时"),
     }
 
     Ok(())

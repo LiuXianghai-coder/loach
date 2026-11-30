@@ -47,22 +47,34 @@ where
         bail!("invalid dns query length: {}", query.len());
     }
 
+    let question = loach_common::dns::question_name(&query)
+        .unwrap_or_else(|| "<invalid dns query>".to_owned());
     let Some(upstream) = upstream else {
-        warn!("收到 DNS 查询，但未配置上游解析器（请设置 [dns] upstream 或系统 /etc/resolv.conf）");
+        warn!(
+            %question,
+            "收到 DNS 查询，但未配置上游解析器（请设置 [dns] upstream 或系统 /etc/resolv.conf）"
+        );
         let _ = tunnel.send(Message::Close).await;
         return Ok(());
     };
+    debug!(%upstream, %question, "转发 DNS 查询");
 
     match resolve(upstream, query, reply_timeout).await {
         Ok(response) => {
-            debug!(%upstream, len = response.len(), "DNS 查询解析成功");
+            debug!(
+                %upstream,
+                %question,
+                answers = ?loach_common::dns::answer_addresses(&response),
+                len = response.len(),
+                "DNS 查询解析成功"
+            );
             if let Err(error) = tunnel.send(Message::Data(response)).await {
-                debug!(%upstream, %error, "发送 DNS 响应失败");
+                debug!(%upstream, %question, %error, "发送 DNS 响应失败");
             }
         }
         Err(error) => {
             let error = loach_common::error::format_chain(error.chain());
-            debug!(%upstream, %error, "DNS 查询解析失败");
+            debug!(%upstream, %question, %error, "DNS 查询解析失败");
         }
     }
 
@@ -110,24 +122,29 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn forwards_query_to_upstream() {
+    async fn forwards_query_and_returns_upstream_bytes_unchanged() {
         let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream = responder.local_addr().unwrap();
+
+        let query = Bytes::from_static(&[0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+        // 上游返回一个带额外字节的响应；服务端必须原样透传，不能改写答案。
+        let mut expected = query.to_vec();
+        expected[2] |= 0x80;
+        expected.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let sent = expected.clone();
+        let expected_query = query.clone();
+
         let server = tokio::spawn(async move {
             let mut buffer = [0u8; 512];
             let (read, peer) = responder.recv_from(&mut buffer).await.unwrap();
-            // 构造最小响应：复制查询并设置 QR 位。
-            let mut response = buffer[..read].to_vec();
-            response[2] |= 0x80;
-            responder.send_to(&response, peer).await.unwrap();
+            assert_eq!(&buffer[..read], &expected_query[..]);
+            responder.send_to(&sent, peer).await.unwrap();
         });
 
-        let query = Bytes::from_static(&[0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
         let response = resolve(upstream, query, Duration::from_secs(2))
             .await
             .unwrap();
-        assert_eq!(&response[..2], &[0x12, 0x34]);
-        assert_eq!(response[2] & 0x80, 0x80);
+        assert_eq!(&response[..], &expected[..]);
         server.await.unwrap();
     }
 

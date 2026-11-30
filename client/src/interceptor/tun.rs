@@ -21,7 +21,7 @@ use tun::AbstractDevice;
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
 use crate::{
     config::{ClientConfig, DnsMode, parse_cidr},
-    tunnel::Tunnel,
+    mux::{MuxOptions, MuxPool},
 };
 
 /// TCP 在 IP 头中的协议号。
@@ -52,7 +52,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         .unwrap_or_else(|_| config.tun.name.clone());
     info!(device = %device_name, mtu = config.tun.mtu, "TUN 设备已创建");
 
-    let server_addrs = Arc::new(resolve_server(&config.server.address).await?);
+    let server_addrs = resolve_server(&config.server.address).await?;
     let server_ips: Vec<IpAddr> = server_addrs.iter().map(|addr| addr.ip()).collect();
     let _routes = install_routes(config, &device_name, &server_ips);
 
@@ -77,9 +77,13 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     }
 
     let (mut stack_sink, mut stack_stream) = stack.split();
-    let authenticator = Arc::new(
-        Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?,
-    );
+    let authenticator =
+        Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?;
+    let pool = Arc::new(MuxPool::new(
+        server_addrs,
+        authenticator,
+        MuxOptions::new(config.mux.connections, config.mux.max_streams),
+    ));
 
     // netstack 输出与 ICMP 回复共用同一个 TUN 写入通道。
     let (tun_tx, mut tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -99,8 +103,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         warn!("dns.filter_aaaa 仅在 dns.mode = \"server\" 时生效");
     }
     let filter_aaaa = config.dns.filter_aaaa;
-    let forward_server_addrs = Arc::clone(&server_addrs);
-    let forward_authenticator = Arc::clone(&authenticator);
+    let forward_pool = Arc::clone(&pool);
     let forward_tun_tx = tun_tx.clone();
     let tun_mtu = usize::from(config.tun.mtu);
     tokio::spawn(async move {
@@ -125,19 +128,12 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                                 port = query.destination_port,
                                 "拦截 DNS 查询"
                             );
-                            let server_addrs = Arc::clone(&forward_server_addrs);
-                            let authenticator = Arc::clone(&forward_authenticator);
+                            let pool = Arc::clone(&forward_pool);
                             let tun_tx = forward_tun_tx.clone();
                             tokio::spawn(async move {
-                                if let Err(error) = super::dns::forward(
-                                    query,
-                                    &server_addrs,
-                                    &authenticator,
-                                    &tun_tx,
-                                    tun_mtu,
-                                    filter_aaaa,
-                                )
-                                .await
+                                if let Err(error) =
+                                    super::dns::forward(query, &pool, &tun_tx, tun_mtu, filter_aaaa)
+                                        .await
                                 {
                                     let error = loach_common::error::format_chain(error.chain());
                                     debug!(%error, "DNS 转发失败");
@@ -153,17 +149,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                             destination = %request.destination,
                             "拦截 ICMP Echo 请求"
                         );
-                        let server_addrs = Arc::clone(&forward_server_addrs);
-                        let authenticator = Arc::clone(&forward_authenticator);
+                        let pool = Arc::clone(&forward_pool);
                         let tun_tx = forward_tun_tx.clone();
                         tokio::spawn(async move {
-                            if let Err(error) = super::icmp::forward(
-                                request,
-                                &server_addrs,
-                                &authenticator,
-                                &tun_tx,
-                            )
-                            .await
+                            if let Err(error) = super::icmp::forward(request, &pool, &tun_tx).await
                             {
                                 let error = loach_common::error::format_chain(error.chain());
                                 debug!(%error, "ICMP 转发失败");
@@ -228,7 +217,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     });
 
     info!(server = %config.server.address, "流量拦截已启动");
-    accept_connections(tcp_listener, server_addrs, authenticator).await
+    accept_connections(tcp_listener, pool).await
 }
 
 fn build_configuration(config: &ClientConfig) -> Result<tun::Configuration> {
@@ -267,23 +256,18 @@ async fn resolve_server(address: &str) -> Result<Vec<SocketAddr>> {
     Ok(unique)
 }
 
-async fn accept_connections(
-    mut tcp_listener: TcpListener,
-    server_addrs: Arc<Vec<SocketAddr>>,
-    authenticator: Arc<Authenticator>,
-) -> Result<()> {
+async fn accept_connections(mut tcp_listener: TcpListener, pool: Arc<MuxPool>) -> Result<()> {
     let mut connections = JoinSet::new();
     while let Some((stream, local_addr, remote_addr)) = tcp_listener.next().await {
         let target = TargetAddr::from(remote_addr);
-        debug!(%local_addr, target = %target, "准备建立隧道连接");
+        debug!(%local_addr, target = %target, "准备打开 mux stream");
         info!(%local_addr, target = %target, "拦截到 TCP 连接");
 
-        let server_addrs = Arc::clone(&server_addrs);
-        let authenticator = Arc::clone(&authenticator);
+        let pool = Arc::clone(&pool);
         connections.spawn(async move {
-            match Tunnel::connect(&server_addrs, target.clone(), &authenticator).await {
+            match pool.connect(target.clone()).await {
                 Ok(tunnel) => {
-                    debug!(%local_addr, target = %target, "隧道已建立，开始双向转发");
+                    debug!(%local_addr, target = %target, "mux stream 已建立，开始双向转发");
                     if let Err(error) = tunnel.relay(stream).await {
                         let closed = loach_common::error::is_connection_closed(error.chain());
                         let error = loach_common::error::format_chain(error.chain());
@@ -302,7 +286,7 @@ async fn accept_connections(
                 }
                 Err(error) => {
                     let error = loach_common::error::format_chain(error.chain());
-                    warn!(%local_addr, target = %target, %error, "建立隧道连接失败");
+                    warn!(%local_addr, target = %target, %error, "打开 mux stream 失败");
                 }
             }
         });

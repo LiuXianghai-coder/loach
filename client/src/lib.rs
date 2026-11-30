@@ -2,4 +2,5 @@
 
 pub mod config;
 pub mod interceptor;
+pub mod mux;
 pub mod tunnel;

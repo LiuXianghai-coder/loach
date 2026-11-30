@@ -63,16 +63,6 @@ pub async fn connect_target(target: &TargetAddr, connect_timeout: Duration) -> R
     Ok(stream)
 }
 
-/// 校验握手并向真实目标发起 TCP 连接。
-pub async fn open_upstream(
-    handshake: &Handshake,
-    authenticator: &Authenticator,
-    connect_timeout: Duration,
-) -> Result<TcpStream> {
-    authenticate(handshake, authenticator)?;
-    connect_target(&handshake.target, connect_timeout).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,7 +101,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_upstream_connects_to_target() {
+    async fn authenticated_session_connects_to_target() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = listener.local_addr().unwrap();
         let accept = tokio::spawn(async move {
@@ -121,7 +111,8 @@ mod tests {
         let authenticator = Authenticator::new("secret").unwrap();
         let handshake = signed_handshake(TargetAddr::from(target_addr), &authenticator);
 
-        let stream = open_upstream(&handshake, &authenticator, Duration::from_secs(5))
+        authenticate(&handshake, &authenticator).unwrap();
+        let stream = connect_target(&handshake.target, Duration::from_secs(5))
             .await
             .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), target_addr);
@@ -129,15 +120,13 @@ mod tests {
         accept.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn open_upstream_rejects_invalid_token() {
+    #[test]
+    fn authenticate_rejects_invalid_token() {
         let authenticator = Authenticator::new("secret").unwrap();
         let mut handshake = signed_handshake("example.com:443".parse().unwrap(), &authenticator);
         handshake.token = Bytes::from_static(b"invalid-token");
 
-        let error = open_upstream(&handshake, &authenticator, Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let error = authenticate(&handshake, &authenticator).unwrap_err();
         assert!(error.to_string().contains("authentication failed"));
     }
 }

@@ -5,4 +5,5 @@ pub mod codec;
 pub mod crypto;
 pub mod dns;
 pub mod error;
+pub mod mux;
 pub mod protocol;

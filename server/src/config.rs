@@ -7,16 +7,22 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use loach_common::mux::{DEFAULT_MUX_STREAMS, MAX_MUX_STREAMS};
 use serde::Deserialize;
 
 const DEFAULT_CONNECT_SECS: u64 = 10;
 const DEFAULT_IDLE_SECS: u64 = 300;
 /// 默认最大并发会话数。
 ///
-/// 每个会话会占用「隧道连接 + 目标连接」两个文件描述符，该上限用于
-/// 把服务端的 fd 用量控制在常见 `ulimit -n`（1024）之下，避免
-/// `accept` 因 `EMFILE` 失败。
+/// 多路复用后，会话是隧道连接上的逻辑 stream；每个会话在连接目标时占用
+/// 一个文件描述符。该上限作为全局信号量，把服务端的 fd 用量控制在常见
+/// `ulimit -n`（1024）之下，超出时新 stream 会被拒绝而不是拖垮进程。
 const DEFAULT_MAX_SESSIONS: usize = 256;
+/// 默认允许的隧道 TCP 连接数。
+///
+/// 每条连接都复用了很多 stream，数值过大会放大 fd 与内存占用；达到上限
+/// 后暂停 `accept`，形成背压。
+const DEFAULT_MAX_CONNECTIONS: usize = 64;
 
 /// 服务端完整配置。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -71,12 +77,24 @@ pub struct ServerSection {
     pub listen: String,
     /// 与客户端共享的密钥。
     pub token: String,
-    /// 允许同时存在的最大会话数。
+    /// 允许同时存在的最大上游会话数。
     ///
-    /// 达到上限后服务端会暂停接受新连接，等已有会话结束后再继续，
-    /// 从而避免文件描述符耗尽（`Too many open files`）。
+    /// 多路复用后一个 TCP 连接上可以承载多个会话；该上限作为全局信号量，
+    /// 在每个会话连接目标前获取。达到上限时只拒绝新会话，不影响已有会话
+    /// 与其他客户端，也不会暂停 `accept`。
     #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
+    /// 允许同时存在的最大隧道 TCP 连接数。
+    ///
+    /// 达到上限后服务端暂停 `accept`，等已有连接结束后再继续。每条连接
+    /// 承载多个 stream，因此不需要像「一条连接一个会话」时那样取很大值。
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    /// 每条隧道连接允许的最大逻辑 stream 数。
+    ///
+    /// 由 yamux 在协议层强制执行，超出时新 stream 会被重置。
+    #[serde(default = "default_max_streams")]
+    pub max_streams: usize,
 }
 
 /// 超时配置（秒）。
@@ -128,6 +146,15 @@ impl ServerConfig {
         if self.server.max_sessions == 0 {
             bail!("server.max_sessions must be greater than 0");
         }
+        if self.server.max_connections == 0 {
+            bail!("server.max_connections must be greater than 0");
+        }
+        if self.server.max_streams == 0 || self.server.max_streams > MAX_MUX_STREAMS {
+            bail!(
+                "server.max_streams must be in 1..={MAX_MUX_STREAMS}, got {}",
+                self.server.max_streams
+            );
+        }
         if self.timeout.connect_secs == 0 {
             bail!("timeout.connect_secs must be greater than 0");
         }
@@ -153,6 +180,14 @@ fn default_max_sessions() -> usize {
     DEFAULT_MAX_SESSIONS
 }
 
+fn default_max_connections() -> usize {
+    DEFAULT_MAX_CONNECTIONS
+}
+
+fn default_max_streams() -> usize {
+    DEFAULT_MUX_STREAMS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +211,8 @@ upstream = "1.1.1.1:53"
         assert_eq!(config.server.listen, "0.0.0.0:8443");
         assert_eq!(config.server.token, "secret");
         assert_eq!(config.server.max_sessions, DEFAULT_MAX_SESSIONS);
+        assert_eq!(config.server.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(config.server.max_streams, DEFAULT_MUX_STREAMS);
         assert_eq!(config.timeout.connect_secs, 5);
         assert_eq!(config.timeout.idle_secs, 120);
         assert_eq!(
@@ -222,6 +259,36 @@ upstream = "1.1.1.1:53"
     }
 
     #[test]
+    fn parses_mux_options() {
+        let text = SAMPLE.replace(
+            r#"token = "secret""#,
+            "token = \"secret\"\nmax_connections = 8\nmax_streams = 128",
+        );
+        let config = ServerConfig::parse(&text).unwrap();
+        assert_eq!(config.server.max_connections, 8);
+        assert_eq!(config.server.max_streams, 128);
+    }
+
+    #[test]
+    fn rejects_invalid_mux_options() {
+        for (field, value, expected) in [
+            ("max_connections", 0usize, "server.max_connections"),
+            ("max_streams", 0usize, "server.max_streams"),
+            ("max_streams", MAX_MUX_STREAMS + 1, "server.max_streams"),
+        ] {
+            let text = SAMPLE.replace(
+                r#"token = "secret""#,
+                &format!("token = \"secret\"\n{field} = {value}"),
+            );
+            let error = ServerConfig::parse(&text).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "`{field} = {value}` should be rejected with `{expected}`"
+            );
+        }
+    }
+
+    #[test]
     fn applies_default_timeouts() {
         let config = ServerConfig::parse(
             r#"
@@ -234,6 +301,8 @@ token = "secret"
         assert_eq!(config.timeout, TimeoutConfig::default());
         assert_eq!(config.timeout.connect_secs, DEFAULT_CONNECT_SECS);
         assert_eq!(config.timeout.idle_secs, DEFAULT_IDLE_SECS);
+        assert_eq!(config.server.max_connections, DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(config.server.max_streams, DEFAULT_MUX_STREAMS);
     }
 
     #[test]

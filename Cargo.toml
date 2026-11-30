@@ -12,6 +12,7 @@ loach-common = { path = "common" }
 
 anyhow = "1"
 bytes = "1"
+futures-io = "0.3"
 futures-util = { version = "0.3", features = ["sink"] }
 hmac = "0.12"
 netstack-smoltcp = "0.2.5"
@@ -22,8 +23,9 @@ subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tokio-util = { version = "0.7", features = ["codec", "rt", "compat"] }
 tun = { version = "0.8", features = ["async"] }
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
+yamux = "0.14"

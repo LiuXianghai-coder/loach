@@ -1,5 +1,5 @@
 # 项目介绍
-`Loach` 是一个基于 "TUN 虚拟网卡" 的代理网络请求的中转程序, 通过在客户端创建虚拟网卡的方式, 将所有请求流量路由到虚拟网卡发送给服务端, 服务端通过解析 TCP 的头部信息, 得到需要发送的目的地址再发送实际的请求, 得到响应后再返回给客户端
+`Loach` 是一个基于 "TUN 虚拟网卡" 的代理网络请求的中转程序, 通过在客户端创建虚拟网卡的方式, 将所有请求流量路由到虚拟网卡发送给服务端, 服务端通过解析 TCP 的头部信息, 得到需要发送的目的地址再发送实际的请求, 得到响应后再返回给客户端。所有代理会话通过 yamux 复用在少量长 TCP 连接上，避免为每条连接重新握手。
 
 # 支持系统
 Linux, MacOS, Windows
@@ -17,6 +17,7 @@ loach/
 │       ├── lib.rs
 │       ├── protocol.rs         # 自定义隧道协议帧（如: [目标IP类型 | 目标IP | 端口 | 数据长度 | Payload]）
 │       ├── codec.rs            # 基于 tokio_util::codec 的粘包/拆包编解码器
+│       ├── mux.rs              # yamux 多路复用：连接前言、连接驱动与 stream 打开
 │       └── crypto.rs           # 隧道流量加密/鉴权模块（防探测与防篡改）
 ├── client/                     # 客户端二进制程序（运行在本地主机）
 │   ├── Cargo.toml
@@ -24,6 +25,7 @@ loach/
 │       ├── lib.rs              # 客户端模块入口
 │       ├── main.rs             # 入口、日志初始化、配置加载、启动流量拦截
 │       ├── config.rs           # 客户端配置解析与校验
+│       ├── mux.rs              # 客户端 mux 连接池（按活跃 stream 数选择连接）
 │       ├── interceptor/        # 流量拦截层
 │       │   ├── mod.rs
 │       │   ├── route.rs        # Linux/Windows TUN 路由安装/清理（含服务端地址防回环）
@@ -52,13 +54,14 @@ loach/
 | 流编解码器     | tokio-util (features = ["codec"])、bytes | 解决 TCP 粘包问题，自定义二进制帧协议（LengthDelimitedCodec） |
 | 流量拦截 (L3)  | tun + smoltcp（或 netstack-lwip）        | tun 负责读写虚拟网卡 IP 包；smoltcp 将原始 IP 包转换为标准 TCP 流 |
 | 流量拦截 (L4)  | socket2、nix                             | 在 Linux 下调用底层系统接口获取 SO_ORIGINAL_DST 原始目标地址 |
-| 隧道加密与复用 | tokio-rustls + yamux（可选）             | rustls 为公网传输提供 TLS 加密；yamux 可在单条 TCP 连接上多路复用多个代理流，降低握手延迟 |
+| 多路复用       | yamux                                    | 在少量长 TCP 连接上复用所有代理会话，减少握手、fd 与 TIME_WAIT |
+| 传输加密       | tokio-rustls（可选）                     | 为公网传输提供 TLS 加密（尚未实现）                          |
 | 配置与日志     | serde、toml、tracing、tracing-subscriber | 解析 TOML 配置文件，输出高性能结构化异步日志                 |
 | 错误处理       | anyhow（应用层）、thiserror（库层）      | 简化异步任务中的错误传播与协议解析异常定义                   |
 
 # 整体工作流程
 1. 流量捕获（Client）：本机浏览器发起 HTTP 请求 -> 被 TUN 网卡或 iptables 拦截 -> Client 提取出真实目标地址（例如 93.184.216.34:80）。
-2. 隧道封装（Client -> Server）：Client 与 Server 建立加密连接（如 TLS），先发送一个握手头帧（包含校验 Token、目标 IP 和端口），随后源源不断地转发应用层 TCP 载荷。
+2. 隧道封装（Client -> Server）：Client 与 Server 建立少量长连接，每条代理会话在连接上打开一条 yamux stream，先发送一个握手头帧（包含校验 Token、目标 IP 和端口），随后源源不断地转发应用层 TCP 载荷。
 3. 代为请求（Server -> Target）：Server 校验 Token 并解析出目标地址 93.184.216.34:80，使用 TcpStream::connect 向真实目标服务器建立连接。
 4. 双向透传（Full-Duplex Relay）：连接建立后，Server 调用 tokio::io::copy_bidirectional，将 Client 的请求发给目标服务器，同时将目标服务器的 HTTP 响应原路写回隧道，最终返回给本机浏览器
 
@@ -102,6 +105,41 @@ cargo run -p loach-client -- config/client.toml
 > 服务器）添加绕过 TUN 的路由：当前用户态协议栈只代理 TCP，UDP DNS 查询若进入
 > TUN 会被直接丢弃，导致域名解析要等完超时重试（表现为 `ping 域名`、浏览器启动
 > 特别慢）。也可以用 `route.exclude` 手动指定其他需要直连的网段。
+
+# 多路复用
+客户端与服务端之间默认只建立少量长 TCP 连接，每条被拦截的 TCP 连接、DNS 查询
+和 ICMP 请求都会在连接上打开一条独立的 yamux stream，因此新会话不再需要额外的
+TCP 握手和 HMAC 握手。服务端为每条 stream 单独连接目标主机，stream 之间互不
+影响；单条连接上的流控由 yamux 的滑动窗口完成。
+
+```toml
+# client.toml
+[mux]
+# 连接池上限与每条连接的最大并发 stream 数（1-256）
+connections = 4
+max_streams = 256
+```
+
+```toml
+# server.toml
+[server]
+# 隧道连接上限、每条连接的 stream 上限、全局上游会话上限
+max_connections = 64
+max_streams = 256
+max_sessions = 256
+```
+
+- `mux.connections` 越大，单条 TCP 丢包造成的队头阻塞影响越小，但 fd 与握手开销
+  也会增加；跨境链路建议保持默认 4。
+- 客户端优先选择活跃 stream 最少的连接；所有连接都达到 `max_streams` 时按需
+  新建连接，达到 `mux.connections` 后新会话等待已有 stream 释放。
+- 服务端达到 `max_sessions` 时只拒绝新 stream，不会暂停 `accept`，也不会影响
+  其他客户端；达到 `max_connections` 时暂停接受新的隧道连接。
+- 服务端的 `max_streams` 不应小于客户端的 `mux.max_streams`，否则超出服务端
+  上限的 stream 会被 yamux 重置。
+- 隧道连接启用了 TCP keepalive（空闲 60 秒后每 20 秒探测一次）。连接断开时
+  其上的 stream 会同时失败，客户端会从连接池移除该连接，后续会话自动重连。
+- 协议版本已升级为 2，旧版客户端与服务端不能互通；升级时请同时更新两端。
 
 # DNS 解析位置
 默认由客户端本地解析 DNS（查询绕过 TUN、直接走物理网络）。如果希望应用拿到的
@@ -199,10 +237,12 @@ RUST_LOG=loach_client=trace,loach_server=trace ./target/debug/loach-client confi
 ```
 
 > 服务端端口暴露在公网时，端口扫描、HTTP/TLS 探测，以及客户端地址或端口
-> 填错都会连上来。服务端读取首帧时使用 4 KiB 的握手帧上限（正常握手帧最长
-> 约 0.5 KiB），非隧道流量的前 4 个字节往往会被读成几十亿字节的长度。这类
-> 连接会直接关闭：进程内第一次用 `warn` 提示原因，后续只在 `debug` 级别
-> 记录，不再显示为「会话异常结束」。
+> 填错都会连上来。服务端首先读取 6 字节 mux 前言（`LOACH` + 协议版本）：
+> 魔数不匹配的连接会直接关闭，进程内第一次用 `warn` 提示原因，后续只在
+> `debug` 级别记录，不再显示为「会话异常结束」。前言版本不匹配说明客户端
+> 与服务端版本不一致，会单独输出 `warn` 提示同时升级。进入 yamux 后，
+> 每条 stream 的首帧仍是握手帧，使用 4 KiB 的帧长上限（正常握手帧最长约
+> 0.5 KiB），过大的非隧道帧会在 stream 级别被拒绝。
 
 日志颜色默认按输出目标自动判断（终端下着色、重定向到文件时不着色），
 也可以用 `--color` 显式控制，或使用标准的 `NO_COLOR` 环境变量：
@@ -233,8 +273,9 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] 服务端 DNS 模式下的 AAAA 过滤（临时规避 IPv6 未代理，便于后续扩展）
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
 - [x] 服务端识别并忽略非隧道流量（端口扫描、HTTP/TLS 误连）
+- [x] yamux 多路复用（连接池、单连接多 stream、DNS/ICMP 复用）
 - [x] Windows 自动路由（PowerShell `NetRoute`，含服务端与 DNS 排除）
 - [ ] macOS 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
-- [ ] TLS 传输加密与 yamux 多路复用
+- [ ] TLS 传输加密（yamux 之上的单连接 TLS）
 - [ ] 握手 token 加入时间戳 / nonce 防重放

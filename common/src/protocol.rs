@@ -31,7 +31,10 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
 /// 当前协议版本。
-pub const PROTOCOL_VERSION: u8 = 1;
+///
+/// 版本 2 起，客户端与服务端之间使用 yamux 多路复用，握手帧运行在单条
+/// 逻辑 stream 内；版本 1 的「一条 TCP 一个会话」连接会在前言阶段被拒绝。
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// 单帧最大长度（外层长度前缀允许的最大值）。
 pub const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
@@ -649,14 +652,15 @@ mod tests {
     #[test]
     fn rejects_invalid_handshake_version_on_encode() {
         let mut buffer = BytesMut::new();
+        let unsupported = PROTOCOL_VERSION.wrapping_add(1);
         let message = Message::Handshake(Handshake {
-            version: 2,
+            version: unsupported,
             target: "example.com:80".parse().unwrap(),
             token: Bytes::new(),
         });
         assert_eq!(
             message.encode(&mut buffer).unwrap_err(),
-            ProtocolError::UnsupportedVersion(2)
+            ProtocolError::UnsupportedVersion(unsupported)
         );
     }
 }

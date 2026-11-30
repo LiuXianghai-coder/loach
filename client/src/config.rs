@@ -1,7 +1,10 @@
 //! 客户端配置解析与校验。
 
 use anyhow::{Context, Result, bail};
-use loach_common::protocol::TargetAddr;
+use loach_common::{
+    mux::{DEFAULT_MUX_CONNECTIONS, DEFAULT_MUX_STREAMS, MAX_MUX_CONNECTIONS, MAX_MUX_STREAMS},
+    protocol::TargetAddr,
+};
 use serde::Deserialize;
 use std::fmt::{Display, Formatter};
 use std::{fs, net::IpAddr, path::Path, str::FromStr};
@@ -22,6 +25,8 @@ pub struct ClientConfig {
     pub route: RouteConfig,
     #[serde(default)]
     pub dns: DnsConfig,
+    #[serde(default)]
+    pub mux: MuxConfig,
 }
 
 impl Display for ClientConfig {
@@ -55,6 +60,30 @@ pub struct DnsConfig {
     /// 会自然回退到 IPv4。
     #[serde(default)]
     pub filter_aaaa: bool,
+}
+
+/// 多路复用配置。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MuxConfig {
+    /// 与服务端保持的最大 TCP 连接数。
+    ///
+    /// 所有代理会话都作为逻辑 stream 复用在少量长连接上。连接数过少时，
+    /// 单条 TCP 的丢包会阻塞所有 stream；过多则增加 fd 与握手开销。
+    #[serde(default = "default_mux_connections")]
+    pub connections: usize,
+    /// 每条连接允许的最大并发逻辑 stream 数。
+    #[serde(default = "default_mux_streams")]
+    pub max_streams: usize,
+}
+
+impl Default for MuxConfig {
+    fn default() -> Self {
+        Self {
+            connections: DEFAULT_MUX_CONNECTIONS,
+            max_streams: DEFAULT_MUX_STREAMS,
+        }
+    }
 }
 
 /// 服务端连接配置。
@@ -136,8 +165,28 @@ impl ClientConfig {
         for cidr in self.route.cidrs.iter().chain(&self.route.exclude) {
             parse_cidr(cidr).with_context(|| format!("invalid route CIDR `{cidr}`"))?;
         }
+        if self.mux.connections == 0 || self.mux.connections > MAX_MUX_CONNECTIONS {
+            bail!(
+                "mux.connections must be in 1..={MAX_MUX_CONNECTIONS}, got {}",
+                self.mux.connections
+            );
+        }
+        if self.mux.max_streams == 0 || self.mux.max_streams > MAX_MUX_STREAMS {
+            bail!(
+                "mux.max_streams must be in 1..={MAX_MUX_STREAMS}, got {}",
+                self.mux.max_streams
+            );
+        }
         Ok(())
     }
+}
+
+fn default_mux_connections() -> usize {
+    DEFAULT_MUX_CONNECTIONS
+}
+
+fn default_mux_streams() -> usize {
+    DEFAULT_MUX_STREAMS
 }
 
 fn default_tun_name() -> String {
@@ -240,6 +289,32 @@ address = "10.88.0.1/24"
         assert_eq!(config.tun.mtu, DEFAULT_TUN_MTU);
         assert_eq!(config.route, RouteConfig::default());
         assert_eq!(config.dns, DnsConfig::default());
+        assert_eq!(config.mux, MuxConfig::default());
+    }
+
+    #[test]
+    fn parses_mux_options() {
+        let text = format!("{SAMPLE}\n[mux]\nconnections = 2\nmax_streams = 128\n");
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(config.mux.connections, 2);
+        assert_eq!(config.mux.max_streams, 128);
+    }
+
+    #[test]
+    fn rejects_invalid_mux_options() {
+        let invalid = [
+            ("connections", "0".to_owned()),
+            ("connections", (MAX_MUX_CONNECTIONS + 1).to_string()),
+            ("max_streams", "0".to_owned()),
+            ("max_streams", (MAX_MUX_STREAMS + 1).to_string()),
+        ];
+        for (field, value) in invalid {
+            let text = format!("{SAMPLE}\n[mux]\n{field} = {value}\n");
+            assert!(
+                ClientConfig::parse(&text).is_err(),
+                "`{field} = {value}` should be rejected"
+            );
+        }
     }
 
     #[test]

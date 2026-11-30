@@ -5,22 +5,19 @@
 //! UDP/IP 包写回 TUN。这样应用拿到的地址与「服务端视角」保持一致。
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use loach_common::{
-    crypto::Authenticator,
-    protocol::{Message, TargetAddr},
-};
+use loach_common::protocol::{Message, TargetAddr};
 use tokio::{sync::mpsc::UnboundedSender, time::timeout};
 use tracing::debug;
 
 use super::packet::ones_complement_sum;
-use crate::tunnel::Tunnel;
+use crate::mux::MuxPool;
 
 /// 等待服务端 DNS 响应的超时时间。
 const DNS_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -300,11 +297,10 @@ fn udp_checksum_v6(source: Ipv6Addr, destination: Ipv6Addr, udp: &[u8]) -> u16 {
     }
 }
 
-/// 拦截一个 DNS 查询：建立隧道、转发查询并把响应写回 TUN。
+/// 拦截一个 DNS 查询：打开 mux stream、转发查询并把响应写回 TUN。
 pub async fn forward(
     query: DnsQuery,
-    server_addrs: &[SocketAddr],
-    authenticator: &Authenticator,
+    pool: &MuxPool,
     tun_tx: &UnboundedSender<Vec<u8>>,
     mtu: usize,
     filter_aaaa: bool,
@@ -340,7 +336,8 @@ pub async fn forward(
         %question,
         "拦截到 DNS 查询，交给服务端解析"
     );
-    let tunnel = Tunnel::connect(server_addrs, TargetAddr::Dns, authenticator)
+    let tunnel = pool
+        .connect(TargetAddr::Dns)
         .await
         .context("failed to connect server for dns")?;
     let mut framed = tunnel.into_inner();

@@ -3,6 +3,7 @@
 use std::{
     env,
     future::Future,
+    io::ErrorKind,
     net::SocketAddr,
     path::PathBuf,
     process,
@@ -11,22 +12,30 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use loach_common::{
     cli::{CliError, ColorChoice, Options},
     codec::TunnelCodec,
     crypto::Authenticator,
-    protocol::{Handshake, MAX_FRAME_LENGTH, MAX_HANDSHAKE_FRAME_LENGTH, Message, TargetAddr},
+    mux::{MUX_PREFACE_LENGTH, MuxServer, PrefaceError, decode_preface},
+    protocol::{
+        Handshake, MAX_FRAME_LENGTH, MAX_HANDSHAKE_FRAME_LENGTH, Message, PROTOCOL_VERSION,
+        TargetAddr,
+    },
 };
 use loach_server::{config::ServerConfig, dns, icmp, relay, session};
 use tokio::{
-    io::AsyncRead,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
     signal,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::timeout,
 };
-use tokio_util::codec::Framed;
+use tokio_util::{
+    codec::Framed,
+    compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
+};
 use tracing::{debug, info, warn};
 use tracing_subscriber::fmt::time::ChronoLocal;
 
@@ -81,30 +90,45 @@ async fn run(config: ServerConfig) -> Result<()> {
     let dns_upstream = config.dns.upstream_addr()?;
     debug!(?dns_upstream, "服务端 DNS 上游解析器");
 
+    let context = SessionContext {
+        authenticator,
+        connect_timeout: Duration::from_secs(config.timeout.connect_secs),
+        idle_timeout: Duration::from_secs(config.timeout.idle_secs),
+        dns_upstream,
+        limiter: Arc::new(Semaphore::new(config.server.max_sessions)),
+        max_streams: config.server.max_streams,
+    };
     serve(
         listener,
-        authenticator,
-        Duration::from_secs(config.timeout.connect_secs),
-        Duration::from_secs(config.timeout.idle_secs),
-        config.server.max_sessions,
-        dns_upstream,
+        context,
+        config.server.max_connections,
         shutdown_signal(),
     )
     .await
 }
 
-/// 接受连接并处理会话，直到 `shutdown` 完成。
-///
-/// 并发会话数达到 `max_sessions` 时暂停 `accept`，等已有会话释放槽位后
-/// 再继续。每个会话占用「隧道连接 + 目标连接」两个文件描述符，限制并发
-/// 可以把 fd 用量控制在进程限制以内，避免 `accept` 报 `Too many open files`。
-async fn serve<S>(
-    listener: TcpListener,
+/// 所有 mux 连接共享的会话配置。
+#[derive(Clone)]
+struct SessionContext {
     authenticator: Arc<Authenticator>,
     connect_timeout: Duration,
     idle_timeout: Duration,
-    max_sessions: usize,
     dns_upstream: Option<SocketAddr>,
+    /// 全局上游会话上限；每条 stream 连接目标前获取一个槽位。
+    limiter: Arc<Semaphore>,
+    /// 每条 mux 连接允许的最大 stream 数。
+    max_streams: usize,
+}
+
+/// 接受 mux 连接并处理其中的 stream，直到 `shutdown` 完成。
+///
+/// 同时存在的隧道 TCP 连接数达到 `max_connections` 时暂停 `accept`，
+/// 等已有连接结束后再继续。上游会话由全局信号量 `limiter` 限制：超出时
+/// 只拒绝新 stream，不会阻塞其他客户端。
+async fn serve<S>(
+    listener: TcpListener,
+    context: SessionContext,
+    max_connections: usize,
     shutdown: S,
 ) -> Result<()>
 where
@@ -116,10 +140,16 @@ where
     tokio::pin!(shutdown);
     let mut sessions = JoinSet::new();
 
-    info!(listen = %local_addr, max_sessions, "开始监听连接");
+    info!(
+        listen = %local_addr,
+        max_connections,
+        max_streams = context.max_streams,
+        max_sessions = context.limiter.available_permits(),
+        "开始监听连接"
+    );
     'accept: loop {
-        // 达到并发上限时不再 accept，形成背压。
-        if sessions.len() >= max_sessions {
+        // 达到连接上限时不再 accept，形成背压。
+        if sessions.len() >= max_connections {
             tokio::select! {
                 _ = &mut shutdown => {
                     info!("收到停机信号");
@@ -142,18 +172,11 @@ where
             accepted = listener.accept() => {
                 match accepted {
                     Ok((socket, peer)) => {
-                        debug!(%peer, "接受新的隧道连接");
-                        let authenticator = Arc::clone(&authenticator);
+                        debug!(%peer, "接受新的 mux 连接");
+                        let context = context.clone();
                         sessions.spawn(async move {
-                            if let Err(error) = handle_connection(
-                                socket,
-                                peer,
-                                authenticator,
-                                connect_timeout,
-                                idle_timeout,
-                                dns_upstream,
-                            )
-                            .await
+                            if let Err(error) =
+                                handle_connection(socket, peer, context).await
                             {
                                 let error = loach_common::error::format_chain(error.chain());
                                 warn!(%peer, %error, "会话异常结束");
@@ -262,23 +285,136 @@ fn log_non_tunnel(peer: SocketAddr, reason: &str) {
     }
 }
 
-async fn handle_connection(
-    socket: TcpStream,
+/// 读取并校验多路复用前言。
+///
+/// 返回 `Ok(false)` 表示这条 TCP 连接不是当前版本的 Loach 客户端（端口
+/// 扫描、HTTP/TLS 误连、旧版客户端），调用方直接关闭即可。
+async fn read_preface(
+    socket: &mut TcpStream,
     peer: SocketAddr,
-    authenticator: Arc<Authenticator>,
     connect_timeout: Duration,
-    idle_timeout: Duration,
-    dns_upstream: Option<SocketAddr>,
-) -> Result<()> {
-    socket
-        .set_nodelay(true)
-        .context("failed to set TCP_NODELAY")?;
+) -> Result<bool> {
+    let mut preface = [0u8; MUX_PREFACE_LENGTH];
+    match timeout(connect_timeout, socket.read_exact(&mut preface)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            if is_disconnect(&error) {
+                debug!(%peer, "连接在前言阶段关闭");
+                return Ok(false);
+            }
+            return Err(error).context("failed to read mux preface");
+        }
+        Err(_) => {
+            debug!(
+                %peer,
+                timeout_secs = connect_timeout.as_secs(),
+                "等待 mux 前言超时，关闭连接"
+            );
+            return Ok(false);
+        }
+    }
 
+    match decode_preface(&preface) {
+        Ok(version) => {
+            debug!(%peer, version, "收到 mux 前言");
+            Ok(true)
+        }
+        Err(PrefaceError::UnsupportedVersion(version)) => {
+            warn!(
+                %peer,
+                client_version = version,
+                server_version = PROTOCOL_VERSION,
+                "客户端协议版本不匹配，连接已关闭（请同时升级客户端与服务端）"
+            );
+            Ok(false)
+        }
+        Err(PrefaceError::InvalidMagic) => {
+            log_non_tunnel(peer, &format!("首部不是 Loach mux 前言: {preface:02x?}"));
+            Ok(false)
+        }
+    }
+}
+
+fn is_disconnect(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::NotConnected
+    )
+}
+
+async fn handle_connection(
+    mut socket: TcpStream,
+    peer: SocketAddr,
+    context: SessionContext,
+) -> Result<()> {
+    loach_common::mux::configure_tcp_stream(&socket)
+        .context("failed to configure tunnel socket")?;
+
+    if !read_preface(&mut socket, peer, context.connect_timeout).await? {
+        return Ok(());
+    }
+
+    let socket = TokioAsyncReadCompatExt::compat(socket);
+    let mut mux = MuxServer::new(socket, context.max_streams);
+    let mut streams = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            inbound = mux.next_stream() => {
+                match inbound {
+                    Some(Ok(stream)) => {
+                        debug!(%peer, "接受 mux stream");
+                        let stream = FuturesAsyncReadCompatExt::compat(stream);
+                        let context = context.clone();
+                        streams.spawn(async move {
+                            if let Err(error) = handle_stream(stream, peer, context).await {
+                                let closed =
+                                    loach_common::error::is_connection_closed(error.chain());
+                                let error = loach_common::error::format_chain(error.chain());
+                                if closed {
+                                    debug!(%peer, %error, "mux stream 因对端断开而结束");
+                                } else {
+                                    warn!(%peer, %error, "mux stream 异常结束");
+                                }
+                            }
+                        });
+                    }
+                    Some(Err(error)) => {
+                        debug!(%peer, %error, "mux 连接异常结束");
+                        break;
+                    }
+                    None => {
+                        debug!(%peer, "mux 连接已关闭");
+                        break;
+                    }
+                }
+            }
+            joined = streams.join_next(), if !streams.is_empty() => {
+                if let Some(Err(error)) = joined {
+                    warn!(%error, "mux stream 任务异常退出");
+                }
+            }
+        }
+    }
+
+    streams.shutdown().await;
+    Ok(())
+}
+
+/// 处理 mux 连接上的一条会话 stream。
+async fn handle_stream<T>(stream: T, peer: SocketAddr, context: SessionContext) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
     let mut framed = Framed::new(
-        socket,
+        stream,
         TunnelCodec::with_max_frame_length(MAX_HANDSHAKE_FRAME_LENGTH),
     );
-    let Some(handshake) = read_handshake(&mut framed, peer, connect_timeout).await? else {
+    let Some(handshake) = read_handshake(&mut framed, peer, context.connect_timeout).await? else {
         return Ok(());
     };
     // 首帧确认是 Loach 握手后，放宽到数据帧的长度上限。
@@ -294,26 +430,46 @@ async fn handle_connection(
     // ICMP/DNS 不是字节流，单独走一次请求/响应，不进入 TCP 转发路径。
     match &handshake.target {
         TargetAddr::Icmp(target) => {
-            session::authenticate(&handshake, &authenticator)
+            session::authenticate(&handshake, &context.authenticator)
                 .with_context(|| format!("failed to establish session for {peer}"))?;
+            let Some(_permit) =
+                acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
+            else {
+                let _ = framed.send(Message::Close).await;
+                return Ok(());
+            };
             debug!(%peer, %target, "ICMP 会话已建立");
-            return icmp::handle(framed, *target, connect_timeout)
+            return icmp::handle(framed, *target, context.connect_timeout)
                 .await
                 .with_context(|| format!("icmp session failed for {peer}"));
         }
         TargetAddr::Dns => {
-            session::authenticate(&handshake, &authenticator)
+            session::authenticate(&handshake, &context.authenticator)
                 .with_context(|| format!("failed to establish session for {peer}"))?;
+            let Some(_permit) =
+                acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
+            else {
+                let _ = framed.send(Message::Close).await;
+                return Ok(());
+            };
             debug!(%peer, "DNS 会话已建立");
-            return dns::handle(framed, dns_upstream, connect_timeout)
+            return dns::handle(framed, context.dns_upstream, context.connect_timeout)
                 .await
                 .with_context(|| format!("dns session failed for {peer}"));
         }
         _ => {}
     }
 
+    session::authenticate(&handshake, &context.authenticator)
+        .with_context(|| format!("failed to establish session for {peer}"))?;
+    let Some(_permit) = acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
+    else {
+        let _ = framed.send(Message::Close).await;
+        return Ok(());
+    };
+
     debug!(%peer, target = %handshake.target, "正在连接目标主机");
-    let upstream = session::open_upstream(&handshake, &authenticator, connect_timeout)
+    let upstream = session::connect_target(&handshake.target, context.connect_timeout)
         .await
         .with_context(|| format!("failed to establish session for {peer}"))?;
     let upstream_local = upstream
@@ -329,7 +485,7 @@ async fn handle_connection(
     info!(%peer, target = %handshake.target, "会话已建立");
 
     debug!(%peer, target = %handshake.target, "开始双向转发");
-    let stats = match relay::relay(framed, upstream, idle_timeout).await {
+    let stats = match relay::relay(framed, upstream, context.idle_timeout).await {
         Ok(stats) => stats,
         Err(error) if loach_common::error::is_connection_closed(error.chain()) => {
             // 客户端取消请求、目标主机提前关闭等都属正常结束，不算会话异常。
@@ -348,6 +504,26 @@ async fn handle_connection(
         "会话已关闭"
     );
     Ok(())
+}
+
+/// 获取一个全局上游会话槽位；超时或信号量关闭时返回 `None`。
+async fn acquire_session_slot(
+    limiter: &Arc<Semaphore>,
+    connect_timeout: Duration,
+    peer: SocketAddr,
+) -> Option<OwnedSemaphorePermit> {
+    match timeout(connect_timeout, Arc::clone(limiter).acquire_owned()).await {
+        Ok(Ok(permit)) => Some(permit),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            debug!(
+                %peer,
+                timeout_secs = connect_timeout.as_secs(),
+                "等待上游会话槽位超时，拒绝新会话"
+            );
+            None
+        }
+    }
 }
 
 fn init_tracing(color: ColorChoice) {
@@ -381,18 +557,48 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use bytes::{Bytes, BytesMut};
-    use futures_util::SinkExt;
-    use loach_common::protocol::{Handshake, TargetAddr};
+    use futures_util::{SinkExt, StreamExt};
+    use loach_common::{
+        mux::{MuxClient, MuxStream},
+        protocol::{Handshake, TargetAddr},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
-    async fn open_tunnel(
-        server_addr: SocketAddr,
+    use super::*;
+
+    type TestStream = Framed<Compat<MuxStream>, TunnelCodec>;
+
+    fn test_context(authenticator: Arc<Authenticator>, max_sessions: usize) -> SessionContext {
+        SessionContext {
+            authenticator,
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(2),
+            dns_upstream: None,
+            limiter: Arc::new(Semaphore::new(max_sessions)),
+            max_streams: 8,
+        }
+    }
+
+    async fn mux_client(server_addr: SocketAddr) -> MuxClient {
+        let socket = TcpStream::connect(server_addr).await.unwrap();
+        MuxClient::connect(socket, 8).await.unwrap()
+    }
+
+    async fn open_stream(
+        client: &MuxClient,
         target: TargetAddr,
         authenticator: &Authenticator,
-    ) -> Framed<TcpStream, TunnelCodec> {
-        let stream = TcpStream::connect(server_addr).await.unwrap();
-        let mut framed = Framed::new(stream, TunnelCodec::new());
+    ) -> TestStream {
+        let stream = client.open_stream().await.unwrap();
+        let mut framed = Framed::new(
+            FuturesAsyncReadCompatExt::compat(stream),
+            TunnelCodec::new(),
+        );
 
         let mut signed = BytesMut::new();
         target.encode(&mut signed).unwrap();
@@ -407,57 +613,139 @@ mod tests {
         framed
     }
 
+    async fn expect_data(stream: &mut TestStream) -> Bytes {
+        match timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out waiting for data frame")
+            .expect("stream ended before data frame")
+            .expect("failed to decode data frame")
+        {
+            Message::Data(payload) => payload,
+            other => panic!("expected data frame, got {other:?}"),
+        }
+    }
+
+    async fn expect_close(stream: &mut TestStream) {
+        match timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out waiting for close frame")
+            .expect("stream ended before close frame")
+            .expect("failed to decode close frame")
+        {
+            Message::Close => {}
+            other => panic!("expected close frame, got {other:?}"),
+        }
+    }
+
+    async fn echo_connections(listener: TcpListener, expected: usize) {
+        for _ in 0..expected {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 1024];
+                loop {
+                    let read = socket.read(&mut buffer).await.unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    socket.write_all(&buffer[..read]).await.unwrap();
+                }
+            });
+        }
+    }
+
     #[tokio::test]
-    async fn pauses_accepting_when_session_limit_is_reached() {
+    async fn serves_multiple_streams_over_one_mux_connection() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let echo = tokio::spawn(echo_connections(upstream, 2));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let authenticator = Arc::new(Authenticator::new("secret").unwrap());
+        let server = tokio::spawn(serve(
+            listener,
+            test_context(Arc::clone(&authenticator), 8),
+            4,
+            std::future::pending::<()>(),
+        ));
+
+        let client = mux_client(server_addr).await;
+        let target = TargetAddr::from(upstream_addr);
+        let mut first = open_stream(&client, target.clone(), &authenticator).await;
+        let mut second = open_stream(&client, target, &authenticator).await;
+
+        first
+            .send(Message::Data(Bytes::from_static(b"alpha")))
+            .await
+            .unwrap();
+        second
+            .send(Message::Data(Bytes::from_static(b"beta")))
+            .await
+            .unwrap();
+
+        assert_eq!(&expect_data(&mut first).await[..], b"alpha");
+        assert_eq!(&expect_data(&mut second).await[..], b"beta");
+
+        first.send(Message::Close).await.unwrap();
+        second.send(Message::Close).await.unwrap();
+        expect_close(&mut first).await;
+        expect_close(&mut second).await;
+
+        echo.abort();
+        drop(client);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn pauses_accepting_when_connection_limit_is_reached() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
         let authenticator = Arc::new(Authenticator::new("secret").unwrap());
-
         let server = tokio::spawn(serve(
             listener,
-            Arc::clone(&authenticator),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            test_context(Arc::clone(&authenticator), 8),
             1,
-            None,
             std::future::pending::<()>(),
         ));
 
         let target = TargetAddr::from(upstream_addr);
-        let first = open_tunnel(server_addr, target.clone(), &authenticator).await;
+        let first_client = mux_client(server_addr).await;
+        let first = open_stream(&first_client, target.clone(), &authenticator).await;
         let (first_upstream, _) = timeout(Duration::from_secs(2), upstream.accept())
             .await
-            .expect("first session should connect to the upstream")
+            .expect("first stream should connect to the upstream")
             .unwrap();
 
-        // 上限已满：第二条隧道不应被处理，也不应该连接上游。
-        let second = open_tunnel(server_addr, target, &authenticator).await;
+        // 连接上限已满：第二条 mux 连接不会被处理，也不应该连接上游。
+        let second_client = mux_client(server_addr).await;
+        let second = open_stream(&second_client, target, &authenticator).await;
         assert!(
             timeout(Duration::from_millis(200), upstream.accept())
                 .await
                 .is_err(),
-            "server accepted more sessions than max_sessions allows"
+            "server accepted more connections than max_connections allows"
         );
 
-        // 结束第一条会话后，服务端应继续处理排队的连接。
+        // 结束第一条连接后，服务端应继续处理排队的连接。
         drop(first);
+        drop(first_client);
         drop(first_upstream);
         let (_second_upstream, _) = timeout(Duration::from_secs(2), upstream.accept())
             .await
-            .expect("queued session should be accepted once a slot frees")
+            .expect("queued connection should be accepted once a slot frees")
             .unwrap();
 
         drop(second);
+        drop(second_client);
         server.abort();
         let _ = server.await;
     }
 
     #[tokio::test]
     async fn rejects_non_tunnel_first_frame() {
-        use tokio::io::AsyncWriteExt;
-
         let (mut client, server) = tokio::io::duplex(1024);
         let mut framed = Framed::new(
             server,
@@ -510,23 +798,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keeps_serving_after_non_tunnel_connection() {
-        use std::io::ErrorKind;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
+    async fn keeps_serving_after_non_tunnel_or_old_protocol_connections() {
         let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server_addr = listener.local_addr().unwrap();
         let authenticator = Arc::new(Authenticator::new("secret").unwrap());
-
         let server = tokio::spawn(serve(
             listener,
-            Arc::clone(&authenticator),
-            Duration::from_secs(2),
-            Duration::from_secs(2),
+            test_context(Arc::clone(&authenticator), 8),
             4,
-            None,
             std::future::pending::<()>(),
         ));
 
@@ -543,15 +824,25 @@ mod tests {
             Err(error) => assert_eq!(error.kind(), ErrorKind::ConnectionReset),
         }
 
-        // 之后的正常客户端仍能建立会话并连接目标主机。
+        // 旧版客户端前言（版本 1）也应被拒绝，但服务端继续工作。
+        let mut old = TcpStream::connect(server_addr).await.unwrap();
+        let mut old_preface = loach_common::mux::encode_preface();
+        old_preface[loach_common::mux::MUX_MAGIC.len()] = PROTOCOL_VERSION - 1;
+        old.write_all(&old_preface).await.unwrap();
+        let mut buffer = [0u8; 1];
+        let _ = timeout(Duration::from_secs(2), old.read(&mut buffer)).await;
+
+        // 之后的正常客户端仍能建立 stream 并连接目标主机。
         let target = TargetAddr::from(upstream_addr);
-        let tunnel = open_tunnel(server_addr, target, &authenticator).await;
+        let client = mux_client(server_addr).await;
+        let tunnel = open_stream(&client, target, &authenticator).await;
         let (_upstream, _) = timeout(Duration::from_secs(2), upstream.accept())
             .await
-            .expect("server should still accept tunnel sessions")
+            .expect("server should still accept mux sessions")
             .unwrap();
 
         drop(tunnel);
+        drop(client);
         server.abort();
         let _ = server.await;
     }

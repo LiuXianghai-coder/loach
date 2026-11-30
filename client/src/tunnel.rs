@@ -1,6 +1,6 @@
 //! 与 Server 建立隧道连接、完成握手，并在本地流与隧道之间双向转发。
 
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bytes::{Bytes, BytesMut};
@@ -12,7 +12,6 @@ use loach_common::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     time::timeout,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
@@ -26,63 +25,6 @@ const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Tunnel<T> {
     framed: Framed<T, TunnelCodec>,
     target: TargetAddr,
-}
-
-impl Tunnel<TcpStream> {
-    /// 连接服务端并发送握手帧。
-    ///
-    /// 传入的是启动时解析好的服务端地址列表，逐个尝试直到成功；这样也能
-    /// 避免每次建连都依赖 DNS（服务端 DNS 模式下客户端自身可能需要它）。
-    /// token 是对目标地址做 HMAC-SHA256 得到的签名，服务端会用相同密钥校验。
-    pub async fn connect(
-        server_addrs: &[SocketAddr],
-        target: TargetAddr,
-        authenticator: &Authenticator,
-    ) -> Result<Self> {
-        let mut signed = BytesMut::new();
-        target
-            .encode(&mut signed)
-            .context("failed to encode target address")?;
-        let token = authenticator.sign(&signed);
-
-        debug!(server = ?server_addrs, target = %target, "正在连接服务端");
-        let stream = connect_server(server_addrs).await?;
-        stream
-            .set_nodelay(true)
-            .context("failed to set TCP_NODELAY")?;
-        debug!(server = ?server_addrs, target = %target, "服务端 TCP 连接已建立");
-
-        let mut framed = Framed::new(stream, TunnelCodec::new());
-        let handshake = Message::Handshake(Handshake::new(
-            target.clone(),
-            Bytes::copy_from_slice(&token),
-        ));
-        debug!(target = %target, token_len = token.len(), "发送握手帧");
-        framed
-            .send(handshake)
-            .await
-            .context("failed to send handshake")?;
-        debug!(target = %target, "握手帧已发送");
-
-        Ok(Self { framed, target })
-    }
-}
-
-async fn connect_server(server_addrs: &[SocketAddr]) -> Result<TcpStream> {
-    let mut last_error = None;
-    for addr in server_addrs {
-        match TcpStream::connect(addr).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => {
-                debug!(%addr, %error, "连接服务端失败，尝试下一个地址");
-                last_error = Some(error);
-            }
-        }
-    }
-    match last_error {
-        Some(error) => Err(error).context("failed to connect to any server address"),
-        None => Err(anyhow!("no server address configured")),
-    }
 }
 
 impl<T> Tunnel<T> {
@@ -101,6 +43,35 @@ impl<T> Tunnel<T>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
+    /// 在一条已建立的 stream 上发送握手帧。
+    ///
+    /// token 是对目标地址做 HMAC-SHA256 得到的签名，服务端会用相同密钥校验。
+    pub async fn open(
+        stream: T,
+        target: TargetAddr,
+        authenticator: &Authenticator,
+    ) -> Result<Self> {
+        let mut signed = BytesMut::new();
+        target
+            .encode(&mut signed)
+            .context("failed to encode target address")?;
+        let token = authenticator.sign(&signed);
+
+        let mut framed = Framed::new(stream, TunnelCodec::new());
+        let handshake = Message::Handshake(Handshake::new(
+            target.clone(),
+            Bytes::copy_from_slice(&token),
+        ));
+        debug!(%target, token_len = token.len(), "发送握手帧");
+        framed
+            .send(handshake)
+            .await
+            .context("failed to send handshake")?;
+        debug!(%target, "握手帧已发送");
+
+        Ok(Self { framed, target })
+    }
+
     /// 在本地流与隧道之间做双向转发。
     ///
     /// 本地流读到 EOF 时向服务端发送 [`Message::Close`]（半关闭）；
@@ -243,19 +214,16 @@ mod tests {
     use super::*;
     use loach_common::protocol::PROTOCOL_VERSION;
     use std::time::Duration;
-    use tokio::net::TcpListener;
     use tokio::time::timeout;
 
     #[tokio::test]
     async fn sends_valid_signed_handshake() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server_addr = listener.local_addr().unwrap();
+        let (client_io, server_io) = tokio::io::duplex(1024);
         let target: TargetAddr = "example.com:443".parse().unwrap();
         let expected_target = target.clone();
 
         let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut framed = Framed::new(socket, TunnelCodec::new());
+            let mut framed = Framed::new(server_io, TunnelCodec::new());
             let handshake = match framed.next().await.unwrap().unwrap() {
                 Message::Handshake(handshake) => handshake,
                 other => panic!("expected handshake, got {other:?}"),
@@ -271,7 +239,7 @@ mod tests {
         });
 
         let authenticator = Authenticator::new("secret").unwrap();
-        let tunnel = Tunnel::connect(&[server_addr], target, &authenticator)
+        let tunnel = Tunnel::open(client_io, target, &authenticator)
             .await
             .unwrap();
         assert_eq!(tunnel.target().to_string(), "example.com:443");

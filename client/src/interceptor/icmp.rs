@@ -5,22 +5,19 @@
 //! 即可看到代理链路的真实可达性与 RTT。由于是应用层转发，TTL 为合成值。
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use loach_common::{
-    crypto::Authenticator,
-    protocol::{Message, TargetAddr},
-};
+use loach_common::protocol::{Message, TargetAddr};
 use tokio::{sync::mpsc::UnboundedSender, time::timeout};
 use tracing::{debug, trace};
 
 use super::packet::ones_complement_sum;
-use crate::tunnel::Tunnel;
+use crate::mux::MuxPool;
 
 /// 等待服务端 ICMP 回复的超时时间。
 const ICMP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -140,16 +137,16 @@ pub fn build_echo_reply(request: &IcmpEchoRequest, reply: &[u8]) -> Option<Vec<u
     }
 }
 
-/// 拦截一个 ICMP Echo 请求：建立隧道、转发请求并把回复写回 TUN。
+/// 拦截一个 ICMP Echo 请求：打开 mux stream、转发请求并把回复写回 TUN。
 pub async fn forward(
     request: IcmpEchoRequest,
-    server_addrs: &[SocketAddr],
-    authenticator: &Authenticator,
+    pool: &MuxPool,
     tun_tx: &UnboundedSender<Vec<u8>>,
 ) -> Result<()> {
     let target = TargetAddr::Icmp(request.destination);
-    debug!(%target, "拦截到 ICMP Echo 请求，建立隧道");
-    let tunnel = Tunnel::connect(server_addrs, target.clone(), authenticator)
+    debug!(%target, "拦截到 ICMP Echo 请求，打开 mux stream");
+    let tunnel = pool
+        .connect(target.clone())
         .await
         .context("failed to connect server for icmp")?;
     let mut framed = tunnel.into_inner();

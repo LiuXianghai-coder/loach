@@ -274,6 +274,22 @@ fn install_dns_capture_routes(guard: &mut RouteGuard, server_addrs: &[IpAddr]) {
             debug!(%addr, "DNS 服务器与服务端同地址，保留服务端排除路由");
             continue;
         }
+        // 地址可能被配置在本机回环接口上，例如 WSL 的 DNS 隧道会把
+        // 10.255.255.254 绑定到 lo。此时内核的 `local` 路由优先于 TUN 路由，
+        // 查询根本不会进入 TUN，加路由也没有意义。
+        match current_route(addr) {
+            Ok(route) if route.is_local() => {
+                warn!(
+                    %addr,
+                    "DNS 服务器是主机本地地址（WSL DNS 隧道常见），查询不会经过 TUN，\
+                     dns.mode = \"server\" 对该解析器不生效；请改用外部 DNS 或关闭 WSL DNS 隧道"
+                );
+                continue;
+            }
+            Ok(_) => {}
+            Err(error) => debug!(%addr, %error, "无法查询 DNS 服务器路由，仍尝试通过 TUN 拦截"),
+        }
+
         let prefix = host_prefix(addr);
         match guard.add_tun_route(&prefix) {
             Ok(()) => debug!(%addr, "已将 DNS 服务器路由到 TUN，查询将由服务端解析"),
@@ -772,6 +788,42 @@ mod tests {
             8,
             "2001:db8::1".parse().unwrap()
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn treats_local_routes_as_host_local() {
+        assert!(
+            CurrentRoute {
+                gateway: None,
+                device: None,
+                local: true,
+            }
+            .is_local()
+        );
+        assert!(
+            CurrentRoute {
+                gateway: None,
+                device: Some("lo".to_owned()),
+                local: false,
+            }
+            .is_local()
+        );
+        assert!(
+            !CurrentRoute {
+                gateway: Some("192.168.1.1".parse().unwrap()),
+                device: Some("eth0".to_owned()),
+                local: false,
+            }
+            .is_local()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detects_loopback_address_as_local() {
+        let route = current_route("127.0.0.1".parse().unwrap()).unwrap();
+        assert!(route.is_local());
     }
 
     #[cfg(target_os = "linux")]

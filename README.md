@@ -123,6 +123,14 @@ filter_aaaa = true
 > 另外，ICMP（`ping`）的目标地址来自客户端应用的解析结果，服务端只会向该地址
 > 发送 Echo 请求，不会重新解析域名。
 
+> **WSL 用户注意**：新版 WSL 默认开启 DNS 隧道（`dnsTunneling=true`），会把
+> `10.255.255.254` 配置在 `lo` 上并监听 53 端口。该地址属于本机，`local` 路由
+> 优先于 TUN 路由，DNS 查询不会进入 TUN，因此 `dns.mode = "server"` 对它不生效，
+> 客户端启动时会输出相应警告。可在 Windows 的 `.wslconfig` 中加入
+> `[wsl2]` 和 `dnsTunneling=false`，或在 `/etc/wsl.conf` 中设置
+> `[network] generateResolvConf=false` 后把 `/etc/resolv.conf` 指向外部 DNS
+> （例如 `nameserver 8.8.8.8`），让 DNS 查询作为真实报文进入 TUN。
+
 `filter_aaaa = true` 时，客户端对 AAAA 查询不再请求服务端，而是直接返回
 `NOERROR`/无记录的应答；`getaddrinfo`、`ping`、浏览器等会自然使用 A 记录。
 该选项仅在 `mode = "server"` 时生效，且只过滤 QTYPE=AAAA 的查询。

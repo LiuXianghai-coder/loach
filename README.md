@@ -1,5 +1,5 @@
 # 项目介绍
-`Loach` 是一个基于 "TUN 虚拟网卡" 的代理网络请求的中转程序, 通过在客户端创建虚拟网卡的方式, 将所有请求流量路由到虚拟网卡发送给服务端, 服务端通过解析 TCP 的头部信息, 得到需要发送的目的地址再发送实际的请求, 得到响应后再返回给客户端。所有代理会话通过 yamux 复用在少量长 TCP 连接上，避免为每条连接重新握手。
+`Loach` 是一个基于 "TUN 虚拟网卡" 的代理网络请求的中转程序, 通过在客户端创建虚拟网卡的方式, 将所有请求流量路由到虚拟网卡发送给服务端, 服务端通过解析 IP/TCP/UDP 的头部信息, 得到需要发送的目的地址再发送实际的请求, 得到响应后再返回给客户端。所有代理会话通过 yamux 复用在少量长 TCP 连接上，避免为每条连接重新握手。
 
 # 支持系统
 Linux, MacOS, Windows
@@ -32,6 +32,7 @@ loach/
 │       │   ├── tun.rs          # (方案A) TUN 设备读写与用户态协议栈转换
 │       │   ├── icmp.rs         # ICMP Echo 拦截与转发
 │       │   ├── dns.rs          # DNS 查询拦截与服务端解析
+│       │   ├── udp.rs          # 通用 UDP 会话表与数据报代理
 │       │   ├── packet.rs       # IP/UDP 校验和等报文工具
 │       │   └── tproxy.rs       # (方案B) Linux 透明代理与 SO_ORIGINAL_DST 提取
 │       └── tunnel.rs           # 与 Server 建立连接、握手与隧道转发
@@ -44,6 +45,7 @@ loach/
         ├── session.rs          # 校验握手，解析目标地址并发起真实 TCP 连接
         ├── icmp.rs             # 服务端 ICMP Echo 探测
         ├── dns.rs              # 服务端 DNS 解析（转发上游）
+        ├── udp.rs              # 服务端 UDP 数据报转发
         └── relay.rs            # 双向全双工数据转发（隧道帧 <-> TCP 流）
 ```
 
@@ -102,9 +104,9 @@ cargo run -p loach-client -- config/client.toml
 > `接受连接失败 error=Too many open files (os error 24)`。
 >
 > 客户端会自动为系统 DNS 服务器（`/etc/resolv.conf` 及 systemd-resolved 的上游
-> 服务器）添加绕过 TUN 的路由：当前用户态协议栈只代理 TCP，UDP DNS 查询若进入
-> TUN 会被直接丢弃，导致域名解析要等完超时重试（表现为 `ping 域名`、浏览器启动
-> 特别慢）。也可以用 `route.exclude` 手动指定其他需要直连的网段。
+> 服务器）添加绕过 TUN 的路由，让 `dns.mode = "client"` 下的解析保持本地直连，
+> 避免多一次隧道往返；否则 UDP 查询也会被当作普通 UDP 代理到服务端。也可以用
+> `route.exclude` 手动指定其他需要直连的网段。
 
 # 多路复用
 客户端与服务端之间默认只建立少量长 TCP 连接，每条被拦截的 TCP 连接、DNS 查询
@@ -140,6 +142,19 @@ max_sessions = 256
 - 隧道连接启用了 TCP keepalive（空闲 60 秒后每 20 秒探测一次）。连接断开时
   其上的 stream 会同时失败，客户端会从连接池移除该连接，后续会话自动重连。
 - 协议版本已升级为 2，旧版客户端与服务端不能互通；升级时请同时更新两端。
+
+# UDP 代理
+TUN 上的 UDP 数据报（QUIC、游戏、普通 DNS 等）按「源地址、源端口、目标地址、
+目标端口」建立会话，每条会话在 mux 连接上打开一条 stream，隧道里的 `Data` 帧
+就是一个完整的数据报。服务端用连通的 UDP socket 原样转发，不合并、不重排。
+
+- 会话默认空闲 60 秒后关闭；发送队列满时丢弃新数据报（符合 UDP 语义）。
+- 每条 UDP 会话在服务端占用一个上游会话槽位（`max_sessions`）和一个 socket
+  文件描述符；大量 QUIC 连接时可相应调大 `max_sessions`。
+- 目前只处理未分片的 IPv4 报文与不带扩展头的 IPv6 报文，其他 UDP 报文会被
+  丢弃，可通过 debug 日志排查。
+- 服务端返回的数据报超过 TUN MTU 时会丢弃，不做 IP 分片。
+- `dns.mode = "server"` 时 UDP:53 仍走专用 DNS 路径，不会进入通用 UDP 代理。
 
 # DNS 解析位置
 默认由客户端本地解析 DNS（查询绕过 TUN、直接走物理网络）。如果希望应用拿到的
@@ -183,9 +198,9 @@ filter_aaaa = true
 `NOERROR`/无记录的应答；`getaddrinfo`、`ping`、浏览器等会自然使用 A 记录。
 该选项仅在 `mode = "server"` 时生效，且只过滤 QTYPE=AAAA 的查询。
 
-> 注意：目前只转发 UDP:53；DNS over TCP（大响应回退）仍按普通 TCP 连接代理到
-> 原 DNS 服务器。服务端解析模式下，客户端自身连接服务端使用启动时缓存的地址，
-> 不再重新解析 DNS。
+> 注意：DNS over TCP（大响应回退）仍按普通 TCP 连接代理到原 DNS 服务器；其他
+> UDP 流量按通用 UDP 代理处理。服务端解析模式下，客户端自身连接服务端使用启动
+> 时缓存的地址，不再重新解析 DNS。
 
 ## IPv6 支持现状与后续计划
 当前拦截层默认只处理 IPv4：
@@ -221,7 +236,9 @@ filter_aaaa = true
 - IPv6 ICMP 的协议与报文构造已支持，但需要 TUN 侧自行配置 IPv6 地址与路由。
 
 # 日志排查
-默认只输出 `info` 级别日志。时间戳使用系统本地时区（RFC 3339，含时区偏移）。
+默认只输出 `info` 级别日志（启动、路由安装、会话错误等）。逐条 TCP 连接、UDP
+数据报、DNS 查询与 ICMP 请求的拦截日志属于 `debug`/`trace`，因此正常浏览时不会
+刷屏。时间戳使用系统本地时区（RFC 3339，含时区偏移）。
 排查“包在哪一步丢失/失败”时，用 `RUST_LOG` 打开 `debug`（每条连接的关键阶段），
 需要逐包排查时使用 `trace`：
 
@@ -269,6 +286,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] 客户端握手连接与本地流双向转发
 - [x] 客户端 TUN 虚拟网卡拦截（`tun` + `netstack-smoltcp`）
 - [x] ICMP Echo 拦截（`ping` 经服务端真实探测目标）
+- [x] UDP 数据报代理（QUIC 等，含会话表与空闲回收）
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
 - [x] 服务端 DNS 模式下的 AAAA 过滤（临时规避 IPv6 未代理，便于后续扩展）
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）

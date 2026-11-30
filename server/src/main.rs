@@ -23,7 +23,7 @@ use loach_common::{
         TargetAddr,
     },
 };
-use loach_server::{config::ServerConfig, dns, icmp, relay, session};
+use loach_server::{config::ServerConfig, dns, icmp, relay, session, udp};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite},
     net::{TcpListener, TcpStream},
@@ -456,6 +456,20 @@ where
             return dns::handle(framed, context.dns_upstream, context.connect_timeout)
                 .await
                 .with_context(|| format!("dns session failed for {peer}"));
+        }
+        TargetAddr::Udp(target) => {
+            session::authenticate(&handshake, &context.authenticator)
+                .with_context(|| format!("failed to establish session for {peer}"))?;
+            let Some(_permit) =
+                acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
+            else {
+                let _ = framed.send(Message::Close).await;
+                return Ok(());
+            };
+            debug!(%peer, %target, "UDP 会话已建立");
+            return udp::handle(framed, *target, context.idle_timeout)
+                .await
+                .with_context(|| format!("udp session failed for {peer}"));
         }
         _ => {}
     }

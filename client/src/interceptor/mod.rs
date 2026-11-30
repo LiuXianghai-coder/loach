@@ -16,6 +16,7 @@ mod packet;
 mod route;
 pub mod tproxy;
 pub mod tun;
+mod udp;
 
 /// 启动流量拦截。
 pub async fn run(config: &ClientConfig) -> Result<()> {

@@ -23,7 +23,7 @@
 
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     str::FromStr,
 };
 
@@ -63,6 +63,8 @@ const ADDR_DOMAIN: u8 = 0x03;
 const ADDR_ICMPV4: u8 = 0x04;
 const ADDR_ICMPV6: u8 = 0x05;
 const ADDR_DNS: u8 = 0x06;
+const ADDR_UDPV4: u8 = 0x07;
+const ADDR_UDPV6: u8 = 0x08;
 
 /// 代理目标地址。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -77,6 +79,8 @@ pub enum TargetAddr {
     Icmp(IpAddr),
     /// 由服务端解析 DNS 查询（没有具体目标地址）。
     Dns,
+    /// UDP 目标地址与端口。
+    Udp(SocketAddr),
 }
 
 impl TargetAddr {
@@ -85,6 +89,7 @@ impl TargetAddr {
         match self {
             TargetAddr::Ipv4(_, port) | TargetAddr::Ipv6(_, port) => *port,
             TargetAddr::Domain { port, .. } => *port,
+            TargetAddr::Udp(addr) => addr.port(),
             TargetAddr::Icmp(_) | TargetAddr::Dns => 0,
         }
     }
@@ -126,6 +131,21 @@ impl TargetAddr {
                 }
             },
             TargetAddr::Dns => dst.put_u8(ADDR_DNS),
+            TargetAddr::Udp(addr) => {
+                validate_port(addr.port())?;
+                match addr {
+                    SocketAddr::V4(addr) => {
+                        dst.put_u8(ADDR_UDPV4);
+                        dst.put_slice(&addr.ip().octets());
+                        dst.put_u16(addr.port());
+                    }
+                    SocketAddr::V6(addr) => {
+                        dst.put_u8(ADDR_UDPV6);
+                        dst.put_slice(&addr.ip().octets());
+                        dst.put_u16(addr.port());
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -168,6 +188,26 @@ impl TargetAddr {
                 Ok(TargetAddr::Icmp(IpAddr::V6(Ipv6Addr::from(octets))))
             }
             ADDR_DNS => Ok(TargetAddr::Dns),
+            ADDR_UDPV4 => {
+                let octets = take_array::<4>(src)?;
+                let port = take_u16(src)?;
+                validate_port(port)?;
+                Ok(TargetAddr::Udp(SocketAddr::V4(SocketAddrV4::new(
+                    Ipv4Addr::from(octets),
+                    port,
+                ))))
+            }
+            ADDR_UDPV6 => {
+                let octets = take_array::<16>(src)?;
+                let port = take_u16(src)?;
+                validate_port(port)?;
+                Ok(TargetAddr::Udp(SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(octets),
+                    port,
+                    0,
+                    0,
+                ))))
+            }
             other => Err(ProtocolError::UnknownAddressType(other)),
         }
     }
@@ -188,6 +228,14 @@ impl FromStr for TargetAddr {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if value == "dns" || value == "dns://" {
             return Ok(TargetAddr::Dns);
+        }
+
+        if let Some(rest) = value.strip_prefix("udp://") {
+            let addr = rest
+                .parse::<SocketAddr>()
+                .map_err(|_| ProtocolError::InvalidAddress(value.to_owned()))?;
+            validate_port(addr.port())?;
+            return Ok(TargetAddr::Udp(addr));
         }
 
         if let Some(rest) = value.strip_prefix("icmp://") {
@@ -234,6 +282,7 @@ impl fmt::Display for TargetAddr {
                 IpAddr::V6(ip) => write!(f, "icmp://[{ip}]"),
             },
             TargetAddr::Dns => write!(f, "dns://"),
+            TargetAddr::Udp(addr) => write!(f, "udp://{addr}"),
         }
     }
 }
@@ -456,6 +505,14 @@ mod tests {
     }
 
     #[test]
+    fn udp_target_roundtrip() {
+        let target = TargetAddr::Udp("1.2.3.4:5353".parse().unwrap());
+        assert_eq!(decode_target(&target), target);
+        let target = TargetAddr::Udp("[2001:db8::1]:5353".parse().unwrap());
+        assert_eq!(decode_target(&target), target);
+    }
+
+    #[test]
     fn dns_target_roundtrip() {
         let target = TargetAddr::Dns;
         assert_eq!(decode_target(&target), target);
@@ -487,6 +544,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_formats_udp_targets() {
+        assert_eq!(
+            "udp://1.2.3.4:5353".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Udp("1.2.3.4:5353".parse().unwrap())
+        );
+        assert_eq!(
+            "udp://[2001:db8::1]:5353".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Udp("[2001:db8::1]:5353".parse().unwrap())
+        );
+        assert_eq!(
+            TargetAddr::Udp("1.2.3.4:5353".parse().unwrap()).to_string(),
+            "udp://1.2.3.4:5353"
+        );
+        assert_eq!(
+            TargetAddr::Udp("[2001:db8::1]:5353".parse().unwrap()).to_string(),
+            "udp://[2001:db8::1]:5353"
+        );
+        assert_eq!(
+            TargetAddr::Udp("1.2.3.4:5353".parse().unwrap()).port(),
+            5353
+        );
+    }
+
+    #[test]
     fn parses_ip_and_domain_targets() {
         assert_eq!(
             "127.0.0.1:80".parse::<TargetAddr>().unwrap(),
@@ -514,6 +595,8 @@ mod tests {
             "::1:80",
             "example.com:not-a-port",
             "example.com:70000",
+            "udp://1.2.3.4:0",
+            "udp://not-an-address",
         ] {
             assert!(
                 input.parse::<TargetAddr>().is_err(),
@@ -539,6 +622,13 @@ mod tests {
                 .to_string(),
             "example.com:8080"
         );
+        assert_eq!(
+            "udp://8.8.8.8:53"
+                .parse::<TargetAddr>()
+                .unwrap()
+                .to_string(),
+            "udp://8.8.8.8:53"
+        );
     }
 
     #[test]
@@ -546,6 +636,17 @@ mod tests {
         let mut buffer = BytesMut::new();
         assert_eq!(
             TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 0)
+                .encode(&mut buffer)
+                .unwrap_err(),
+            ProtocolError::InvalidPort(0)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_port_udp_on_encode() {
+        let mut buffer = BytesMut::new();
+        assert_eq!(
+            TargetAddr::Udp("1.2.3.4:0".parse().unwrap())
                 .encode(&mut buffer)
                 .unwrap_err(),
             ProtocolError::InvalidPort(0)

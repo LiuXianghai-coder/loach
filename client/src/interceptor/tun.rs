@@ -2,8 +2,9 @@
 //!
 //! 流程：
 //! 1. 使用 `tun` 创建并配置虚拟网卡；
-//! 2. 将网卡上的 IP 包送入 `netstack-smoltcp` 用户态协议栈，由它完成 TCP 握手；
-//! 3. 每建立一条 TCP 连接，就向服务端打开一条隧道并将连接双向转发。
+//! 2. TCP 包送入 `netstack-smoltcp` 用户态协议栈，由它完成 TCP 握手；
+//! 3. 每建立一条 TCP 连接，就向服务端打开一条 mux stream 并双向转发；
+//! 4. DNS、ICMP Echo 与通用 UDP 数据报在进入协议栈前拦截，经隧道转发。
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -108,7 +109,13 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     let tun_mtu = usize::from(config.tun.mtu);
     tokio::spawn(async move {
         let mut packets = 0u64;
-        let mut dropped_non_tcp = 0u64;
+        let mut dropped_other = 0u64;
+        let udp_flows = super::udp::UdpFlows::new();
+        let udp_forwarder = super::udp::UdpForwarder::new(
+            Arc::clone(&forward_pool),
+            forward_tun_tx.clone(),
+            tun_mtu,
+        );
         while let Some(packet) = tun_stream.next().await {
             match packet {
                 Ok(packet) => {
@@ -161,17 +168,22 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                         continue;
                     }
 
+                    if let Some(datagram) = super::udp::parse(&packet) {
+                        udp_flows.dispatch(datagram, &udp_forwarder);
+                        continue;
+                    }
+
                     let protocol = ip_protocol(&packet);
                     if protocol != Some(TCP_PROTOCOL) {
-                        dropped_non_tcp += 1;
-                        if dropped_non_tcp == 1 {
+                        dropped_other += 1;
+                        if dropped_other == 1 {
                             debug!(
                                 ?protocol,
                                 len = packet.len(),
-                                "TUN 目前只代理 TCP、DNS 与 ICMP Echo，其他协议的包会被丢弃"
+                                "TUN 目前只代理 TCP、UDP、DNS 与 ICMP Echo，其他协议的包会被丢弃"
                             );
-                        } else if dropped_non_tcp % 1024 == 0 {
-                            debug!(dropped_non_tcp, "非 TCP/DNS/ICMP 包持续被丢弃");
+                        } else if dropped_other % 1024 == 0 {
+                            debug!(dropped_other, "非 TCP/UDP/DNS/ICMP 包持续被丢弃");
                         }
                     }
                     if let Err(error) = stack_sink.send(packet).await {
@@ -261,7 +273,7 @@ async fn accept_connections(mut tcp_listener: TcpListener, pool: Arc<MuxPool>) -
     while let Some((stream, local_addr, remote_addr)) = tcp_listener.next().await {
         let target = TargetAddr::from(remote_addr);
         debug!(%local_addr, target = %target, "准备打开 mux stream");
-        info!(%local_addr, target = %target, "拦截到 TCP 连接");
+        debug!(%local_addr, target = %target, "拦截到 TCP 连接");
 
         let pool = Arc::clone(&pool);
         connections.spawn(async move {

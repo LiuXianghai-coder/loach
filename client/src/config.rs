@@ -114,6 +114,12 @@ pub struct TunConfig {
     pub mtu: u16,
     /// 虚拟网卡地址，CIDR 格式，例如 `10.88.0.1/24`。
     pub address: String,
+    /// 虚拟网卡的 IPv6 地址，CIDR 格式，例如 `fd00::1/64`。
+    ///
+    /// 配置后 TUN 会同时承载 IPv6；`route.cidrs` 中的 IPv6 网段（例如
+    /// `2000::/3`、`fc00::/7`）才会被安装。未配置时 IPv6 流量不会进入 TUN。
+    #[serde(default)]
+    pub ipv6_address: Option<String>,
 }
 
 /// 路由规则。
@@ -183,6 +189,13 @@ impl ClientConfig {
         }
         parse_cidr(&self.tun.address)
             .with_context(|| format!("invalid tun.address `{}`", self.tun.address))?;
+        if let Some(ipv6_address) = &self.tun.ipv6_address {
+            let (address, _) = parse_cidr(ipv6_address)
+                .with_context(|| format!("invalid tun.ipv6_address `{ipv6_address}`"))?;
+            if !address.is_ipv6() {
+                bail!("tun.ipv6_address `{ipv6_address}` must be an IPv6 CIDR");
+            }
+        }
         for cidr in self.route.cidrs.iter().chain(&self.route.exclude) {
             parse_cidr(cidr).with_context(|| format!("invalid route CIDR `{cidr}`"))?;
         }
@@ -279,6 +292,7 @@ token = "secret"
 name = "loach0"
 mtu = 1500
 address = "10.88.0.1/24"
+ipv6_address = "fd00::1/64"
 
 [route]
 cidrs = ["0.0.0.0/0"]
@@ -297,6 +311,7 @@ filter_aaaa = false
         assert_eq!(config.tun.name, "loach0");
         assert_eq!(config.tun.mtu, 1500);
         assert_eq!(config.tun.address, "10.88.0.1/24");
+        assert_eq!(config.tun.ipv6_address.as_deref(), Some("fd00::1/64"));
         assert_eq!(config.route.cidrs, ["0.0.0.0/0"]);
         assert_eq!(config.route.exclude, ["127.0.0.0/8"]);
         assert_eq!(config.dns.mode, DnsMode::Client);
@@ -392,9 +407,24 @@ address = "10.88.0.1/24"
         .unwrap();
         assert_eq!(config.tun.name, DEFAULT_TUN_NAME);
         assert_eq!(config.tun.mtu, DEFAULT_TUN_MTU);
+        assert_eq!(config.tun.ipv6_address, None);
         assert_eq!(config.route, RouteConfig::default());
         assert_eq!(config.dns, DnsConfig::default());
         assert_eq!(config.mux, MuxConfig::default());
+    }
+
+    #[test]
+    fn rejects_invalid_ipv6_tun_address() {
+        for ipv6_address in ["10.0.0.1/24", "not-a-cidr", "fd00::1/129"] {
+            let text = SAMPLE.replace(
+                r#"ipv6_address = "fd00::1/64""#,
+                &format!(r#"ipv6_address = "{ipv6_address}""#),
+            );
+            assert!(
+                ClientConfig::parse(&text).is_err(),
+                "`{ipv6_address}` should be rejected"
+            );
+        }
     }
 
     #[test]

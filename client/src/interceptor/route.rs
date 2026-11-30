@@ -92,6 +92,14 @@ pub(super) fn install(
     server_addrs: &[IpAddr],
     direct_addrs: &[IpAddr],
 ) -> RouteGuard {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if config.route.cidrs.iter().any(|cidr| cidr == "::/0") {
+        warn!(
+            "route.cidrs 包含 ::/0：链路本地（fe80::/10）与组播（ff00::/8）也会被路由进 TUN，\
+             可能影响邻居发现与 mDNS；建议改用 2000::/3 与 fc00::/7"
+        );
+    }
+
     #[cfg(target_os = "linux")]
     {
         install_linux(config, device_name, server_addrs, direct_addrs)
@@ -112,10 +120,93 @@ pub(super) fn install(
                  并确保服务端地址与直连域名地址不经过 TUN（否则会形成流量回环或代理直连域名）"
             );
         }
+        if config.tun.ipv6_address.is_some() {
+            warn!(
+                device = %device_name,
+                "自动配置 TUN IPv6 地址目前仅支持 Linux 与 Windows，请手动为 TUN 设备添加 IPv6 地址"
+            );
+        }
         let _ = server_addrs;
         let _ = direct_addrs;
         RouteGuard
     }
+}
+
+/// `tun.address` 本身是否为 IPv6；此时 TUN 创建时已配置 IPv6 地址。
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn primary_tun_is_ipv6(config: &ClientConfig) -> bool {
+    parse_cidr(&config.tun.address)
+        .map(|(address, _)| address.is_ipv6())
+        .unwrap_or(false)
+}
+
+/// 判断某个网段是否可以安装到 TUN：IPv6 需要 TUN 上存在可用的 IPv6 地址。
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn family_ready(cidr: &str, ipv6_ready: bool) -> bool {
+    Family::of_cidr(cidr) != Family::V6 || ipv6_ready
+}
+
+/// 为 TUN 设备配置 `tun.ipv6_address`；返回 IPv6 是否可用于自动路由。
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn configure_ipv6(config: &ClientConfig, device_name: &str) -> bool {
+    let Some(cidr) = config.tun.ipv6_address.as_deref() else {
+        return false;
+    };
+    match configure_ipv6_address(device_name, cidr) {
+        Ok(()) => {
+            info!(device = %device_name, address = %cidr, "已配置 TUN IPv6 地址");
+            true
+        }
+        Err(error) => {
+            warn!(
+                device = %device_name,
+                address = %cidr,
+                %error,
+                "配置 TUN IPv6 地址失败，将跳过 IPv6 自动路由"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_ipv6_address(device_name: &str, cidr: &str) -> Result<()> {
+    // `nodad` 跳过重复地址检测，否则地址会先处于 tentative 状态，
+    // 应用在这段时间内无法把它作为源地址，连接会失败。
+    let output = Command::new("ip")
+        .args(["-6", "addr", "replace", cidr, "dev", device_name, "nodad"])
+        // 固定英文输出，便于日志排查。
+        .env("LC_ALL", "C")
+        .output()
+        .context("failed to run `ip -6 addr replace`")?;
+    if !output.status.success() {
+        bail!(
+            "`ip -6 addr replace {cidr} dev {device_name} nodad` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn configure_ipv6_address(device_name: &str, cidr: &str) -> Result<()> {
+    let (address, prefix) = parse_cidr(cidr)?;
+    let script = r#"
+$existing = Get-NetIPAddress -InterfaceAlias $env:LOACH_ADAPTER -IPAddress $env:LOACH_ADDRESS -AddressFamily IPv6 -ErrorAction SilentlyContinue
+if ($null -eq $existing) {
+    New-NetIPAddress -InterfaceAlias $env:LOACH_ADAPTER -IPAddress $env:LOACH_ADDRESS -PrefixLength $env:LOACH_PREFIX -AddressFamily IPv6 -ErrorAction Stop | Out-Null
+}
+"#;
+    powershell_checked(
+        script,
+        &[
+            ("LOACH_ADAPTER", device_name.to_owned()),
+            ("LOACH_ADDRESS", address.to_string()),
+            ("LOACH_PREFIX", prefix.to_string()),
+        ],
+        "New-NetIPAddress",
+    )?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -126,6 +217,7 @@ fn install_linux(
     direct_addrs: &[IpAddr],
 ) -> RouteGuard {
     let mut guard = RouteGuard::new(device_name.to_owned());
+    let ipv6_ready = configure_ipv6(config, device_name) || primary_tun_is_ipv6(config);
 
     if config.route.cidrs.is_empty() {
         debug!("route.cidrs 为空，跳过自动路由");
@@ -202,7 +294,7 @@ fn install_linux(
         DnsMode::Client => {
             install_dns_bypass_routes(&mut guard, &config.route.cidrs, &covered_server_addrs)
         }
-        DnsMode::Server => install_dns_capture_routes(&mut guard, server_addrs),
+        DnsMode::Server => install_dns_capture_routes(&mut guard, server_addrs, ipv6_ready),
     }
 
     // 5. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
@@ -211,6 +303,10 @@ fn install_linux(
             let Some(route) = normalized_cidr(&route) else {
                 continue;
             };
+            if !family_ready(&route, ipv6_ready) {
+                debug!(route = %route, "未配置可用的 tun.ipv6_address，跳过 IPv6 TUN 路由");
+                continue;
+            }
             if is_route_excluded(&route, &config.route.exclude) {
                 debug!(route = %route, "该网段已在 exclude 中，跳过 TUN 路由");
                 continue;
@@ -331,10 +427,14 @@ fn install_dns_bypass_routes(
 
 /// 服务端解析模式：把 DNS 服务器路由进 TUN，让客户端拦截查询。
 #[cfg(target_os = "linux")]
-fn install_dns_capture_routes(guard: &mut RouteGuard, server_addrs: &[IpAddr]) {
+fn install_dns_capture_routes(guard: &mut RouteGuard, server_addrs: &[IpAddr], ipv6_ready: bool) {
     for addr in loach_common::dns::system_nameservers() {
         if addr.is_loopback() || addr.is_unspecified() || is_link_local(addr) {
             debug!(%addr, "跳过本机/链路本地的 DNS 服务器");
+            continue;
+        }
+        if addr.is_ipv6() && !ipv6_ready {
+            debug!(%addr, "未配置可用的 tun.ipv6_address，跳过 IPv6 DNS 服务器");
             continue;
         }
         if server_addrs.contains(&addr) {
@@ -950,11 +1050,11 @@ fn parse_route_lookup(output: &str, family: Family) -> Result<WindowsNextHop> {
     })
 }
 
-/// 读取系统中配置的 IPv4 DNS 服务器。
+/// 读取系统中配置的 IPv4/IPv6 DNS 服务器。
 #[cfg(target_os = "windows")]
 fn windows_dns_servers() -> Vec<IpAddr> {
     let output = match powershell_checked(
-        r#"(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses"#,
+        r#"(Get-DnsClientServerAddress -ErrorAction SilentlyContinue).ServerAddresses"#,
         &[],
         "Get-DnsClientServerAddress",
     ) {
@@ -1151,6 +1251,7 @@ fn install_windows(
     direct_addrs: &[IpAddr],
 ) -> RouteGuard {
     let mut guard = RouteGuard::new();
+    let ipv6_ready = configure_ipv6(config, device_name) || primary_tun_is_ipv6(config);
 
     if config.route.cidrs.is_empty() {
         debug!("route.cidrs 为空，跳过自动路由");
@@ -1290,11 +1391,11 @@ fn install_windows(
                     debug!(%addr, "DNS 服务器与服务端同地址，保留服务端排除路由");
                     continue;
                 }
-                if addr.is_ipv6() {
-                    debug!(%addr, "跳过 IPv6 DNS 服务器（TUN 目前只代理 IPv4）");
+                if addr.is_ipv6() && !ipv6_ready {
+                    debug!(%addr, "未配置可用的 tun.ipv6_address，跳过 IPv6 DNS 服务器");
                     continue;
                 }
-                guard.add_tun(host_prefix(*addr), Family::V4, tun_index);
+                guard.add_tun(host_prefix(*addr), Family::of_ip(*addr), tun_index);
             }
         }
     }
@@ -1305,11 +1406,16 @@ fn install_windows(
             let Some(prefix) = normalized_cidr(&route) else {
                 continue;
             };
+            let family = Family::of_cidr(&route);
+            if !family_ready(&route, ipv6_ready) {
+                debug!(%prefix, "未配置可用的 tun.ipv6_address，跳过 IPv6 TUN 路由");
+                continue;
+            }
             if is_route_excluded(&prefix, &config.route.exclude) {
                 debug!(%prefix, "该网段已在 exclude 中，跳过 TUN 路由");
                 continue;
             }
-            guard.add_tun(prefix, Family::of_cidr(&route), tun_index);
+            guard.add_tun(prefix, family, tun_index);
         }
     }
 
@@ -1392,6 +1498,16 @@ mod tests {
         if let Ok(index) = windows_adapter_index("loach0") {
             assert!(index > 0);
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn skips_ipv6_routes_without_tun_ipv6_address() {
+        assert!(family_ready("0.0.0.0/1", false));
+        assert!(!family_ready("2000::/3", false));
+        assert!(!family_ready("fc00::/7", false));
+        assert!(family_ready("2000::/3", true));
+        assert!(family_ready("fc00::/7", true));
     }
 
     #[cfg(target_os = "linux")]

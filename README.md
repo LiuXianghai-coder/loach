@@ -230,28 +230,24 @@ filter_aaaa = true
 > UDP 流量按通用 UDP 代理处理。服务端解析模式下，客户端自身连接服务端使用启动
 > 时缓存的地址，不再重新解析 DNS。
 
-## IPv6 支持现状与后续计划
-当前拦截层默认只处理 IPv4：
+## IPv6 支持
+拦截层现已支持 IPv6，与 IPv4 共用同一套隧道：
 
-- `route.cidrs` 默认是 `0.0.0.0/0`，只会安装 IPv4 的 TUN 路由；
-- TUN 设备只按 `tun.address` 配置一个地址（示例为 IPv4），没有 IPv6 地址和
-  `::/0` 路由；
-- 因此双栈主机上 `getaddrinfo` 按 RFC 6724 会把 AAAA 排在前面，`ping 域名`
-  可能选中 IPv6 地址并绕过隧道，表现为「解析正常但没有被代理」。
+- 在 `[tun]` 中配置 `ipv6_address`（例如 `fd00::1/64`）后，客户端会为该 TUN
+  设备添加 IPv6 地址；未配置时 IPv6 流量不会进入 TUN。
+- 在 `route.cidrs` 中加入需要代理的 IPv6 网段，例如 `2000::/3`（全球单播）和
+  `fc00::/7`（ULA）。不建议直接使用 `::/0`，否则链路本地（`fe80::/10`）和
+  组播（`ff00::/8`）也会被路由进 TUN，可能影响邻居发现与 mDNS。
+- 服务端需要具备 IPv6 出口（TCP 连接、UDP 与 ICMP 探测都依赖系统的 IPv6
+  连通性）。
+- 服务端地址、`route.exclude` 与 `route.exclude_domains` 中的 IPv6 地址都会
+  自动安装绕过 TUN 的路由（Linux/Windows）；macOS 仍需手动配置。
 
-在 IPv6 全链路打通之前，建议在服务端解析模式下开启 `filter_aaaa = true`，或
-单次使用 `ping -4` / `curl -4` 验证 IPv4 代理路径。
+如果 `route.cidrs` 包含 IPv6 网段但没有配置可用的 `tun.ipv6_address`，客户端会
+跳过 IPv6 TUN 路由并输出 debug 日志，避免把 IPv6 流量送进没有地址的 TUN。
 
-后续完整支持 IPv6 需要：
-
-1. 客户端 TUN 支持配置 IPv6 地址（现有配置只有一个 `tun.address`，需要扩展为
-   双地址或新增 `tun.ipv6_address`）；
-2. `route.cidrs` 增加 `::/0`，安装 IPv6 TUN 路由，并为服务端 IPv6 地址添加排除
-   路由以避免回环；
-3. 服务端具备 IPv6 出口（TCP 连接与 ICMP 探测都依赖系统的 IPv6 连通性）；
-4. 验证 netstack 的 IPv6 TCP 链路（协议与 ICMP/DNS 报文层已经支持 IPv6）。
-
-完成上述工作后再关闭 `filter_aaaa`，即可让 IPv6 流量也走代理。
+启用 IPv6 后不再需要 `filter_aaaa`；如果仍希望应用只使用 IPv4，可以保留该选项
+（仅在 `dns.mode = "server"` 时生效）。
 
 # ICMP（ping）支持
 客户端会拦截发往 TUN 的 ICMP Echo Request，通过隧道交给服务端，由服务端向真实目标发送 ICMP 请求并回传结果，因此 `ping` 反映的是「经代理链路」的真实可达性与 RTT。
@@ -261,7 +257,8 @@ filter_aaaa = true
   服务端只向该地址发送 Echo 请求。两侧 DNS 结果不同时，目标地址自然也会不同；
 - 这是应用层转发，`ping` 显示的 TTL 为合成值（64），不代表真实跳数；
 - 目标不可达时表现为 ping 丢包，服务端 debug 日志会给出具体原因；
-- IPv6 ICMP 的协议与报文构造已支持，但需要 TUN 侧自行配置 IPv6 地址与路由。
+- IPv6 ICMP 的协议与报文构造已支持；需要在 `[tun]` 配置 `ipv6_address`，并把
+  对应 IPv6 网段加入 `route.cidrs`。
 
 # 日志排查
 默认只输出 `info` 级别日志（启动、路由安装、会话错误等）。逐条 TCP 连接、UDP
@@ -316,7 +313,8 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] ICMP Echo 拦截（`ping` 经服务端真实探测目标）
 - [x] UDP 数据报代理（QUIC 等，含会话表与空闲回收）
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
-- [x] 服务端 DNS 模式下的 AAAA 过滤（临时规避 IPv6 未代理，便于后续扩展）
+- [x] 服务端 DNS 模式下的 AAAA 过滤（可选；IPv6 代理已支持，通常不需要开启）
+- [x] IPv6 代理（`tun.ipv6_address` + IPv6 TUN 路由，TCP/UDP/DNS/ICMP 全链路）
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
 - [x] 服务端识别并忽略非隧道流量（端口扫描、HTTP/TLS 误连）
 - [x] yamux 多路复用（连接池、单连接多 stream、DNS/ICMP 复用）

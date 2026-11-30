@@ -84,20 +84,22 @@ impl Family {
 
 /// 安装配置中的路由。
 ///
-/// `server_addrs` 是服务端解析得到的地址，用于避免流量回环。
+/// `server_addrs` 是服务端解析得到的地址，用于避免流量回环；
+/// `direct_addrs` 是直连域名在本地解析出的地址，需要绕过 TUN。
 pub(super) fn install(
     config: &ClientConfig,
     device_name: &str,
     server_addrs: &[IpAddr],
+    direct_addrs: &[IpAddr],
 ) -> RouteGuard {
     #[cfg(target_os = "linux")]
     {
-        install_linux(config, device_name, server_addrs)
+        install_linux(config, device_name, server_addrs, direct_addrs)
     }
 
     #[cfg(target_os = "windows")]
     {
-        install_windows(config, device_name, server_addrs)
+        install_windows(config, device_name, server_addrs, direct_addrs)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -107,16 +109,22 @@ pub(super) fn install(
                 device = %device_name,
                 routes = ?config.route.cidrs,
                 "自动路由目前仅支持 Linux 与 Windows，请手动将上述网段路由到 TUN 设备，\
-                 并确保服务端地址不经过 TUN（否则会形成流量回环）"
+                 并确保服务端地址与直连域名地址不经过 TUN（否则会形成流量回环或代理直连域名）"
             );
         }
         let _ = server_addrs;
+        let _ = direct_addrs;
         RouteGuard
     }
 }
 
 #[cfg(target_os = "linux")]
-fn install_linux(config: &ClientConfig, device_name: &str, server_addrs: &[IpAddr]) -> RouteGuard {
+fn install_linux(
+    config: &ClientConfig,
+    device_name: &str,
+    server_addrs: &[IpAddr],
+    direct_addrs: &[IpAddr],
+) -> RouteGuard {
     let mut guard = RouteGuard::new(device_name.to_owned());
 
     if config.route.cidrs.is_empty() {
@@ -179,7 +187,15 @@ fn install_linux(config: &ClientConfig, device_name: &str, server_addrs: &[IpAdd
         }
     }
 
-    // 3. DNS 解析位置：
+    // 3. 直连域名：为启动时本地解析出的地址添加绕过 TUN 的主机路由。
+    install_direct_routes(
+        &mut guard,
+        &config.route.cidrs,
+        direct_addrs,
+        &covered_server_addrs,
+    );
+
+    // 4. DNS 解析位置：
     //    - client：让 DNS 查询绕过 TUN，由本地解析器直接访问 DNS 服务器；
     //    - server：把 DNS 服务器路由进 TUN，由客户端拦截后交给服务端解析。
     match config.dns.mode {
@@ -189,7 +205,7 @@ fn install_linux(config: &ClientConfig, device_name: &str, server_addrs: &[IpAdd
         DnsMode::Server => install_dns_capture_routes(&mut guard, server_addrs),
     }
 
-    // 4. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
+    // 5. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
     for cidr in &config.route.cidrs {
         for route in expand_default_route(cidr) {
             let Some(route) = normalized_cidr(&route) else {
@@ -246,6 +262,38 @@ fn install_exclude_routes(guard: &mut RouteGuard, cidrs: &[String], excludes: &[
                 }
             }
             Err(error) => warn!(%cidr, %error, "无法查询 exclude 网段路由"),
+        }
+    }
+}
+
+/// 为直连域名解析出的地址添加绕过 TUN 的主机路由。
+///
+/// 只有会落进 `route.cidrs`（即本来会被送进 TUN）的地址才需要处理；
+/// 与服务端地址重合时跳过，避免重复添加与删除。
+#[cfg(target_os = "linux")]
+fn install_direct_routes(
+    guard: &mut RouteGuard,
+    cidrs: &[String],
+    direct_addrs: &[IpAddr],
+    covered_server_addrs: &[IpAddr],
+) {
+    for addr in direct_addrs {
+        if covered_server_addrs.contains(addr) {
+            continue;
+        }
+        if !is_covered_by(cidrs, *addr) {
+            debug!(%addr, "直连域名地址不在代理网段内，无需添加绕过路由");
+            continue;
+        }
+        match current_route(*addr) {
+            Ok(route) if route.is_local() => {
+                debug!(%addr, "直连域名解析到本机地址，无需添加绕过路由");
+            }
+            Ok(route) => match guard.add_host_exception(*addr, &route) {
+                Ok(()) => info!(%addr, "已为直连域名地址添加绕过 TUN 的路由"),
+                Err(error) => warn!(%addr, %error, "无法为直连域名地址添加绕过路由"),
+            },
+            Err(error) => warn!(%addr, %error, "无法查询直连域名地址路由，跳过"),
         }
     }
 }
@@ -1100,6 +1148,7 @@ fn install_windows(
     config: &ClientConfig,
     device_name: &str,
     server_addrs: &[IpAddr],
+    direct_addrs: &[IpAddr],
 ) -> RouteGuard {
     let mut guard = RouteGuard::new();
 
@@ -1204,7 +1253,21 @@ fn install_windows(
         }
     }
 
-    // 3. DNS 解析位置。
+    // 3. 直连域名：为本地解析出的地址添加绕过 TUN 的主机路由。
+    for addr in direct_addrs {
+        if covered_server_addrs.contains(addr) || !is_covered_by(&config.route.cidrs, *addr) {
+            continue;
+        }
+        match windows_find_route(*addr) {
+            Ok(next) if loopback_index == Some(next.interface_index) => {
+                debug!(%addr, "直连域名解析到本机地址，无需添加绕过路由");
+            }
+            Ok(next) => guard.add_bypass(host_prefix(*addr), Family::of_ip(*addr), next),
+            Err(error) => warn!(%addr, %error, "无法查询直连域名地址路由，跳过"),
+        }
+    }
+
+    // 4. DNS 解析位置。
     match config.dns.mode {
         DnsMode::Client => {
             for addr in &dns_servers {
@@ -1236,7 +1299,7 @@ fn install_windows(
         }
     }
 
-    // 4. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
+    // 5. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
     for cidr in &config.route.cidrs {
         for route in expand_default_route(cidr) {
             let Some(prefix) = normalized_cidr(&route) else {

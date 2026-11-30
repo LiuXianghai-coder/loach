@@ -14,17 +14,114 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use loach_common::protocol::{Message, TargetAddr};
 use tokio::{sync::mpsc::UnboundedSender, time::timeout};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::packet::ones_complement_sum;
 use crate::mux::MuxPool;
 
 /// 等待服务端 DNS 响应的超时时间。
 const DNS_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// 启动时解析直连域名的超时时间。
+const DOMAIN_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_PORT: u16 = 53;
 const DNS_HEADER_LEN: usize = 12;
 const UDP_HEADER_LEN: usize = 8;
 const UDP_PROTOCOL: u8 = 17;
+
+/// AAAA 记录的 QTYPE。
+const DNS_TYPE_AAAA: u16 = 28;
+/// A 记录的 QTYPE。
+const DNS_TYPE_A: u16 = 1;
+/// IN 记录的 QCLASS。
+const DNS_CLASS_IN: u16 = 1;
+/// 直连域名应答的 TTL（秒）。
+const DIRECT_TTL: u32 = 60;
+
+/// 启动时在本地解析出的直连域名及其地址。
+///
+/// 客户端在安装 TUN 路由前用系统解析器解析这些域名，因此拿到的始终是
+/// 物理网络视角的地址。`dns.mode = "server"` 时，针对这些域名的 A/AAAA
+/// 查询直接由这里返回，避免应用拿到服务端解析出的、无法直连的地址。
+#[derive(Debug, Clone, Default)]
+pub struct DirectDomains {
+    entries: Vec<DirectDomainEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct DirectDomainEntry {
+    domain: String,
+    addresses: Vec<IpAddr>,
+}
+
+impl DirectDomains {
+    /// 在本地解析所有直连域名；失败的域名只记录日志，不影响其他域名。
+    pub async fn resolve(domains: &[String]) -> Self {
+        let mut entries = Vec::new();
+        for domain in domains {
+            let resolved = timeout(
+                DOMAIN_RESOLVE_TIMEOUT,
+                tokio::net::lookup_host((domain.as_str(), 0)),
+            )
+            .await;
+            match resolved {
+                Ok(Ok(addrs)) => {
+                    let mut addresses: Vec<IpAddr> = Vec::new();
+                    for addr in addrs {
+                        if !addresses.contains(&addr.ip()) {
+                            addresses.push(addr.ip());
+                        }
+                    }
+                    if addresses.is_empty() {
+                        warn!(%domain, "直连域名没有解析出任何地址，将继续走代理");
+                        continue;
+                    }
+                    debug!(%domain, ?addresses, "直连域名已在本地解析");
+                    entries.push(DirectDomainEntry {
+                        domain: domain.clone(),
+                        addresses,
+                    });
+                }
+                Ok(Err(error)) => {
+                    warn!(%domain, %error, "直连域名本地解析失败，将继续走代理")
+                }
+                Err(_) => warn!(%domain, "直连域名本地解析超时，将继续走代理"),
+            }
+        }
+        Self { entries }
+    }
+
+    /// 汇总所有直连地址（去重），用于安装绕过 TUN 的主机路由。
+    pub fn addresses(&self) -> Vec<IpAddr> {
+        let mut addresses: Vec<IpAddr> = Vec::new();
+        for entry in &self.entries {
+            for addr in &entry.addresses {
+                if !addresses.contains(addr) {
+                    addresses.push(*addr);
+                }
+            }
+        }
+        addresses
+    }
+
+    /// 返回与问题域名匹配的地址；优先使用最长（最具体）的域名规则。
+    fn addresses_for(&self, name: &str) -> Option<&[IpAddr]> {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        self.entries
+            .iter()
+            .filter(|entry| domain_matches(&name, &entry.domain))
+            .max_by_key(|entry| entry.domain.len())
+            .map(|entry| entry.addresses.as_slice())
+    }
+}
+
+/// 判断 `name` 是否等于 `domain` 或是其子域名。
+fn domain_matches(name: &str, domain: &str) -> bool {
+    if name == domain {
+        return true;
+    }
+    name.strip_suffix(domain)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
 
 /// 从 TUN 收到的 IP 包中解析出的 DNS 查询（UDP:53）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,9 +225,6 @@ fn parse_udp(udp: &[u8]) -> Option<(u16, u16, &[u8])> {
     Some((source_port, destination_port, payload))
 }
 
-/// AAAA 记录的 QTYPE。
-const DNS_TYPE_AAAA: u16 = 28;
-
 /// 判断是否为需要过滤的 AAAA 查询；返回封装好的空 NOERROR 应答。
 ///
 /// 当前代理只拦截 IPv4，服务端 DNS 返回的 AAAA 无法被代理。开启过滤后
@@ -191,6 +285,59 @@ fn empty_response(query: &DnsQuery) -> Option<Vec<u8>> {
     response.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
     response.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
     response.extend_from_slice(&payload[DNS_HEADER_LEN..end]);
+    Some(response)
+}
+
+/// 用启动时本地解析出的地址构造 A/AAAA 应答。
+///
+/// 只处理 QTYPE=A/AAAA、QCLASS=IN 的查询。解析结果中没有对应地址族时
+/// 返回「NOERROR、无记录」，既不会把查询交给服务端，也避免应用拿到未经
+/// 直连路由的地址。
+fn direct_response(query: &DnsQuery, addresses: &[IpAddr]) -> Option<Vec<u8>> {
+    let payload = &query.payload;
+    let end = question_end(payload)?;
+    let question_type = u16::from_be_bytes([payload[end - 4], payload[end - 3]]);
+    let question_class = u16::from_be_bytes([payload[end - 2], payload[end - 1]]);
+    if question_class != DNS_CLASS_IN || !matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA) {
+        return None;
+    }
+
+    let answers: Vec<IpAddr> = addresses
+        .iter()
+        .copied()
+        .filter(|addr| match question_type {
+            DNS_TYPE_A => addr.is_ipv4(),
+            DNS_TYPE_AAAA => addr.is_ipv6(),
+            _ => false,
+        })
+        .collect();
+
+    let query_flags = u16::from_be_bytes([payload[2], payload[3]]);
+    let flags = 0x8000 | 0x0080 | (query_flags & 0x0100); // QR | RA | 保留 RD
+    let mut response = Vec::with_capacity(end + answers.len() * 28);
+    response.extend_from_slice(&payload[0..2]); // ID
+    response.extend_from_slice(&flags.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    response.extend_from_slice(&(answers.len() as u16).to_be_bytes()); // ANCOUNT
+    response.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    response.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    response.extend_from_slice(&payload[DNS_HEADER_LEN..end]);
+    for addr in answers {
+        response.extend_from_slice(&[0xc0, 0x0c]); // 指向问题区的域名
+        response.extend_from_slice(&question_type.to_be_bytes());
+        response.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+        response.extend_from_slice(&DIRECT_TTL.to_be_bytes());
+        match addr {
+            IpAddr::V4(ip) => {
+                response.extend_from_slice(&4u16.to_be_bytes());
+                response.extend_from_slice(&ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                response.extend_from_slice(&16u16.to_be_bytes());
+                response.extend_from_slice(&ip.octets());
+            }
+        }
+    }
     Some(response)
 }
 
@@ -304,6 +451,7 @@ pub async fn forward(
     tun_tx: &UnboundedSender<Vec<u8>>,
     mtu: usize,
     filter_aaaa: bool,
+    direct_domains: &DirectDomains,
 ) -> Result<()> {
     let question = loach_common::dns::question_name(&query.payload)
         .unwrap_or_else(|| "<invalid dns query>".to_owned());
@@ -327,6 +475,39 @@ pub async fn forward(
                 mtu,
                 "AAAA 空应答超过 TUN MTU，改为请求服务端"
             );
+        }
+    }
+
+    // 直连域名：用启动时本地解析出的地址直接应答，避免把查询交给服务端后
+    // 拿到无法直连的地址。只处理 A/AAAA 查询，其他类型仍按原逻辑转发。
+    if let Some(addresses) = direct_domains.addresses_for(&question) {
+        if let Some(response) = direct_response(&query, addresses) {
+            match build_response(&query, &response) {
+                Some(packet) if packet.len() <= mtu => {
+                    tun_tx
+                        .send(packet)
+                        .context("failed to queue dns response")?;
+                    debug!(
+                        server = %query.destination,
+                        %question,
+                        ?addresses,
+                        "直连域名：已用本地解析地址回应 DNS 查询"
+                    );
+                    return Ok(());
+                }
+                Some(packet) => debug!(
+                    server = %query.destination,
+                    %question,
+                    len = packet.len(),
+                    mtu,
+                    "直连域名的 DNS 应答超过 TUN MTU，改为请求服务端"
+                ),
+                None => debug!(
+                    server = %query.destination,
+                    %question,
+                    "直连域名的 DNS 应答无效，改为请求服务端"
+                ),
+            }
         }
     }
 
@@ -564,6 +745,107 @@ mod tests {
     fn filters_only_aaaa_queries() {
         assert!(filtered_aaaa_packet(&query_with_type(DNS_TYPE_AAAA)).is_some());
         assert!(filtered_aaaa_packet(&query_with_type(1)).is_none());
+    }
+
+    #[test]
+    fn matches_direct_domains_including_subdomains() {
+        let direct = DirectDomains {
+            entries: vec![
+                DirectDomainEntry {
+                    domain: "example.com".to_owned(),
+                    addresses: vec!["1.2.3.4".parse().unwrap()],
+                },
+                DirectDomainEntry {
+                    domain: "sub.example.com".to_owned(),
+                    addresses: vec!["5.6.7.8".parse().unwrap()],
+                },
+            ],
+        };
+
+        assert_eq!(
+            direct.addresses_for("example.com"),
+            Some(&["1.2.3.4".parse().unwrap()][..])
+        );
+        assert_eq!(
+            direct.addresses_for("WWW.Example.COM."),
+            Some(&["1.2.3.4".parse().unwrap()][..])
+        );
+        // 更具体的规则优先。
+        assert_eq!(
+            direct.addresses_for("a.sub.example.com"),
+            Some(&["5.6.7.8".parse().unwrap()][..])
+        );
+        assert!(direct.addresses_for("badexample.com").is_none());
+        assert!(direct.addresses_for("example.com.evil.com").is_none());
+        assert!(direct.addresses_for("com").is_none());
+
+        let mut addresses = direct.addresses();
+        addresses.sort();
+        assert_eq!(
+            addresses,
+            vec![
+                "1.2.3.4".parse::<IpAddr>().unwrap(),
+                "5.6.7.8".parse::<IpAddr>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn answers_direct_domains_with_local_addresses() {
+        let ipv4: IpAddr = "1.2.3.4".parse().unwrap();
+        let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+
+        let response = direct_response(&query_with_type(DNS_TYPE_A), &[ipv4, ipv6]).unwrap();
+        assert_eq!(
+            loach_common::dns::answer_addresses(&response),
+            vec![ipv4],
+            "A 查询只返回 IPv4 地址"
+        );
+        assert_eq!(&response[0..2], &[0x12, 0x34], "transaction id preserved");
+        let flags = u16::from_be_bytes([response[2], response[3]]);
+        assert_eq!(flags & 0x8000, 0x8000, "QR");
+        assert_eq!(flags & 0x0080, 0x0080, "RA");
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1, "ANCOUNT");
+
+        let response = direct_response(&query_with_type(DNS_TYPE_AAAA), &[ipv4, ipv6]).unwrap();
+        assert_eq!(
+            loach_common::dns::answer_addresses(&response),
+            vec![ipv6],
+            "AAAA 查询只返回 IPv6 地址"
+        );
+
+        // 没有对应地址族时返回 NOERROR、无记录，而不是把查询交给服务端。
+        let response = direct_response(&query_with_type(DNS_TYPE_A), &[ipv6]).unwrap();
+        assert!(loach_common::dns::answer_addresses(&response).is_empty());
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0, "ANCOUNT");
+        assert_eq!(response[3] & 0x0f, 0, "NOERROR");
+    }
+
+    #[test]
+    fn ignores_non_address_queries_for_direct_domains() {
+        let addresses = [IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))];
+        // QTYPE=HTTPS(65)
+        assert!(direct_response(&query_with_type(65), &addresses).is_none());
+    }
+
+    #[test]
+    fn builds_valid_direct_response_packet() {
+        let query = parse_query(&ipv4_query_packet()).unwrap();
+        let response = direct_response(&query, &["1.2.3.4".parse().unwrap()]).unwrap();
+        let packet = build_response(&query, &response).unwrap();
+
+        assert_eq!(packet[9], UDP_PROTOCOL);
+        assert_eq!(&packet[12..16], &[8, 8, 8, 8]);
+        assert_eq!(&packet[16..20], &[10, 88, 0, 1]);
+        assert_eq!(&packet[28..], &response[..]);
+
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&packet[12..20]);
+        pseudo.push(0);
+        pseudo.push(UDP_PROTOCOL);
+        pseudo.extend_from_slice(&packet[24..26]);
+        pseudo.extend_from_slice(&packet[20..]);
+        assert_eq!(ones_complement_sum(&pseudo), 0, "UDP checksum");
     }
 
     #[test]

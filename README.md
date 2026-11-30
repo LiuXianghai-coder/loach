@@ -106,7 +106,8 @@ cargo run -p loach-client -- config/client.toml
 > 客户端会自动为系统 DNS 服务器（`/etc/resolv.conf` 及 systemd-resolved 的上游
 > 服务器）添加绕过 TUN 的路由，让 `dns.mode = "client"` 下的解析保持本地直连，
 > 避免多一次隧道往返；否则 UDP 查询也会被当作普通 UDP 代理到服务端。也可以用
-> `route.exclude` 手动指定其他需要直连的网段。
+> `route.exclude` 手动指定其他需要直连的网段，或用 `route.exclude_domains`
+> 指定需要直连的域名（见下文「域名直连」）。
 
 # 多路复用
 客户端与服务端之间默认只建立少量长 TCP 连接，每条被拦截的 TCP 连接、DNS 查询
@@ -155,6 +156,33 @@ TUN 上的 UDP 数据报（QUIC、游戏、普通 DNS 等）按「源地址、�
   丢弃，可通过 debug 日志排查。
 - 服务端返回的数据报超过 TUN MTU 时会丢弃，不做 IP 分片。
 - `dns.mode = "server"` 时 UDP:53 仍走专用 DNS 路径，不会进入通用 UDP 代理。
+
+# 域名直连
+有些域名（例如内网服务、本地开发站点或无需代理的站点）不需要经过代理，可以直接
+从原来的物理网卡访问。可在 `client.toml` 中用 `route.exclude_domains` 配置：
+
+```toml
+[route]
+cidrs = ["0.0.0.0/0"]
+exclude_domains = ["corp.internal", "*.example.com"]
+```
+
+启动时客户端会在安装 TUN 路由**之前**用系统解析器在本地解析这些域名，并为解析
+出的每个地址添加一条指向物理网卡的主机路由（`/32` 或 `/128`）。因此发往这些
+地址的 TCP、UDP 与 ICMP 流量都直接从原有网卡发出，不进入 TUN，也不会到达
+`loach-server`。
+
+- 域名匹配包含子域名：`example.com` 同时匹配 `www.example.com`；
+  `*.example.com` 与 `example.com` 等价；域名不区分大小写，也忽略末尾的点。
+- 地址只在客户端启动时解析一次。若域名在运行期间切换到新地址（例如 CDN 轮换），
+  新地址仍会经过代理；需要刷新时重启客户端即可。
+- `dns.mode = "server"` 时，客户端还会拦截针对这些域名的 A/AAAA 查询，直接
+  用启动时本地解析出的地址应答，避免应用拿到服务端视角的地址后被代理。
+  `filter_aaaa = true` 仍然优先于该行为。
+- `dns.mode = "client"` 时应用使用本地 DNS 的实时解析结果。如果结果与启动时
+  解析出的地址不同，该地址仍会经过代理（因为路由只能按地址匹配）。
+- 自动路由目前仅支持 Linux 与 Windows；macOS 需要手动为这些地址添加绕过 TUN
+  的路由。
 
 # DNS 解析位置
 默认由客户端本地解析 DNS（查询绕过 TUN、直接走物理网络）。如果希望应用拿到的

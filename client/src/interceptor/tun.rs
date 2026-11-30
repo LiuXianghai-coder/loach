@@ -55,7 +55,18 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     let server_addrs = resolve_server(&config.server.address).await?;
     let server_ips: Vec<IpAddr> = server_addrs.iter().map(|addr| addr.ip()).collect();
-    let _routes = install_routes(config, &device_name, &server_ips);
+    // 必须在安装 TUN 路由之前解析直连域名，否则系统解析器会把查询送进 TUN。
+    let direct_domains =
+        super::dns::DirectDomains::resolve(&config.route.normalized_exclude_domains()?).await;
+    let direct_addrs = direct_domains.addresses();
+    if !direct_addrs.is_empty() {
+        info!(
+            domains = ?config.route.exclude_domains,
+            addresses = direct_addrs.len(),
+            "直连域名已在本地解析"
+        );
+    }
+    let _routes = install_routes(config, &device_name, &server_ips, &direct_addrs);
 
     let framed = device.into_framed();
     let (mut tun_sink, mut tun_stream) = framed.split();
@@ -104,6 +115,8 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         warn!("dns.filter_aaaa 仅在 dns.mode = \"server\" 时生效");
     }
     let filter_aaaa = config.dns.filter_aaaa;
+    let direct_domains = Arc::new(direct_domains);
+    let forward_direct = Arc::clone(&direct_domains);
     let forward_pool = Arc::clone(&pool);
     let forward_tun_tx = tun_tx.clone();
     let tun_mtu = usize::from(config.tun.mtu);
@@ -137,10 +150,17 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                             );
                             let pool = Arc::clone(&forward_pool);
                             let tun_tx = forward_tun_tx.clone();
+                            let direct = Arc::clone(&forward_direct);
                             tokio::spawn(async move {
-                                if let Err(error) =
-                                    super::dns::forward(query, &pool, &tun_tx, tun_mtu, filter_aaaa)
-                                        .await
+                                if let Err(error) = super::dns::forward(
+                                    query,
+                                    &pool,
+                                    &tun_tx,
+                                    tun_mtu,
+                                    filter_aaaa,
+                                    &direct,
+                                )
+                                .await
                                 {
                                     let error = loach_common::error::format_chain(error.chain());
                                     debug!(%error, "DNS 转发失败");

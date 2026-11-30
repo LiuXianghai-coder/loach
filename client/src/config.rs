@@ -126,6 +126,27 @@ pub struct RouteConfig {
     /// 不经过代理的网段。
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// 不经过代理的域名。
+    ///
+    /// 客户端在安装 TUN 路由前用系统解析器解析这些域名，并为解析出的地址
+    /// 添加指向物理网卡的主机路由；`dns.mode = "server"` 时还会直接用这些
+    /// 地址回应针对它们的 A/AAAA 查询。子域名同样会被排除。
+    #[serde(default)]
+    pub exclude_domains: Vec<String>,
+}
+
+impl RouteConfig {
+    /// 返回规范化后的直连域名（小写、去除尾部点与通配前缀、去重）。
+    pub(crate) fn normalized_exclude_domains(&self) -> Result<Vec<String>> {
+        let mut domains: Vec<String> = Vec::new();
+        for domain in &self.exclude_domains {
+            let normalized = normalize_domain(domain)?;
+            if !domains.contains(&normalized) {
+                domains.push(normalized);
+            }
+        }
+        Ok(domains)
+    }
 }
 
 impl ClientConfig {
@@ -165,6 +186,9 @@ impl ClientConfig {
         for cidr in self.route.cidrs.iter().chain(&self.route.exclude) {
             parse_cidr(cidr).with_context(|| format!("invalid route CIDR `{cidr}`"))?;
         }
+        self.route
+            .normalized_exclude_domains()
+            .context("invalid route.exclude_domains")?;
         if self.mux.connections == 0 || self.mux.connections > MAX_MUX_CONNECTIONS {
             bail!(
                 "mux.connections must be in 1..={MAX_MUX_CONNECTIONS}, got {}",
@@ -212,6 +236,34 @@ pub(crate) fn parse_cidr(value: &str) -> Result<(IpAddr, u8)> {
         bail!("prefix length {prefix} in CIDR `{value}` exceeds {max_prefix}");
     }
     Ok((address, prefix))
+}
+
+/// 规范化配置中的域名：去除空白、尾部点与 `*.` 通配前缀，并转为小写。
+///
+/// 匹配时同时覆盖该域名及其子域名，因此 `*.example.com` 与
+/// `example.com` 等价。
+pub(crate) fn normalize_domain(value: &str) -> Result<String> {
+    let domain = value.trim();
+    let domain = domain.strip_prefix("*.").unwrap_or(domain);
+    let domain = domain.trim_end_matches('.');
+    if domain.is_empty() {
+        bail!("domain `{value}` must not be empty");
+    }
+    if domain.len() > 253 {
+        bail!("domain `{value}` is longer than 253 characters");
+    }
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            bail!("domain `{value}` contains an invalid label");
+        }
+        if !label
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+        {
+            bail!("domain `{value}` contains an invalid character");
+        }
+    }
+    Ok(domain.to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -269,6 +321,59 @@ filter_aaaa = false
         );
 
         let text = SAMPLE.replace(r#"mode = "client""#, r#"mode = "upstream""#);
+        assert!(ClientConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn parses_exclude_domains() {
+        let text = SAMPLE.replace(
+            r#"exclude = ["127.0.0.0/8"]"#,
+            r#"exclude = ["127.0.0.0/8"]
+exclude_domains = ["Example.COM", "*.corp.internal", "example.com."]"#,
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.route.exclude_domains,
+            ["Example.COM", "*.corp.internal", "example.com."]
+        );
+        assert_eq!(
+            config.route.normalized_exclude_domains().unwrap(),
+            ["example.com", "corp.internal"]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_exclude_domains() {
+        for domain in [
+            "",
+            " ",
+            "*.",
+            "bad domain.com",
+            "a..b",
+            "foo/bar",
+            "例子.com",
+        ] {
+            let text = SAMPLE.replace(
+                r#"exclude = ["127.0.0.0/8"]"#,
+                &format!(
+                    r#"exclude = ["127.0.0.0/8"]
+exclude_domains = ["{domain}"]"#
+                ),
+            );
+            assert!(
+                ClientConfig::parse(&text).is_err(),
+                "`{domain}` should be rejected"
+            );
+        }
+
+        let long_label = "a".repeat(64);
+        let text = SAMPLE.replace(
+            r#"exclude = ["127.0.0.0/8"]"#,
+            &format!(
+                r#"exclude = ["127.0.0.0/8"]
+exclude_domains = ["{long_label}.com"]"#
+            ),
+        );
         assert!(ClientConfig::parse(&text).is_err());
     }
 

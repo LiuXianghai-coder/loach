@@ -36,6 +36,14 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// 单帧最大长度（外层长度前缀允许的最大值）。
 pub const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
 
+/// 握手帧的最大长度。
+///
+/// 正常握手帧最长约 517 字节（消息类型、版本、域名、端口与 token 各占
+/// 少量字节）。服务端读取首帧时使用这个更小的上限：非隧道流量（端口
+/// 扫描、HTTP/TLS 误连）的前 4 个字节往往会被解析成几十亿字节的长度，
+/// 提前拒绝既能给出更明确的日志，也避免按 [`MAX_FRAME_LENGTH`] 预留内存。
+pub const MAX_HANDSHAKE_FRAME_LENGTH: usize = 4 * 1024;
+
 /// token 最大长度，受 `token_len:u8` 限制。
 pub const MAX_TOKEN_LENGTH: usize = u8::MAX as usize;
 

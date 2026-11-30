@@ -168,6 +168,12 @@ RUST_LOG=loach_server=debug ./target/debug/loach-server config/server.toml
 RUST_LOG=loach_client=trace,loach_server=trace ./target/debug/loach-client config/client.toml
 ```
 
+> 服务端端口暴露在公网时，端口扫描、HTTP/TLS 探测，以及客户端地址或端口
+> 填错都会连上来。服务端读取首帧时使用 4 KiB 的握手帧上限（正常握手帧最长
+> 约 0.5 KiB），非隧道流量的前 4 个字节往往会被读成几十亿字节的长度。这类
+> 连接会直接关闭：进程内第一次用 `warn` 提示原因，后续只在 `debug` 级别
+> 记录，不再显示为「会话异常结束」。
+
 日志颜色默认按输出目标自动判断（终端下着色、重定向到文件时不着色），
 也可以用 `--color` 显式控制，或使用标准的 `NO_COLOR` 环境变量：
 
@@ -196,6 +202,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
 - [x] 服务端 DNS 模式下的 AAAA 过滤（临时规避 IPv6 未代理，便于后续扩展）
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
+- [x] 服务端识别并忽略非隧道流量（端口扫描、HTTP/TLS 误连）
 - [ ] macOS / Windows 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
 - [ ] TLS 传输加密与 yamux 多路复用

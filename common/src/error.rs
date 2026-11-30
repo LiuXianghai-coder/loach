@@ -2,7 +2,7 @@
 
 use std::{error::Error as StdError, io::ErrorKind};
 
-use crate::codec::CodecError;
+use crate::{codec::CodecError, protocol::ProtocolError};
 
 /// 判断错误链中是否包含“对端已断开”这类正常的连接结束。
 ///
@@ -23,6 +23,38 @@ where
                 CodecError::TruncatedFrame => return true,
                 CodecError::Io(io) if is_io_disconnect(io) => return true,
                 _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// 判断错误链是否表示“对端发来的不是 Loach 隧道协议”。
+///
+/// 服务端端口暴露在公网时，端口扫描、HTTP/TLS 探测，以及客户端地址或
+/// 端口配置错误都会连上来；它们的前 4 个字节会被长度前缀解析成巨大的
+/// 帧长度（[`CodecError::FrameTooLarge`]）。这类连接在建立会话之前就
+/// 结束了，不属于会话异常，调用方可以直接关闭并降低日志级别。
+///
+/// 协议版本不匹配（[`ProtocolError::UnsupportedVersion`]）返回 `false`：
+/// 对端确实是 Loach 客户端，只是版本不同，应当作为异常提示出来。
+pub fn is_non_tunnel_traffic<'a, I>(chain: I) -> bool
+where
+    I: IntoIterator<Item = &'a (dyn StdError + 'static)>,
+{
+    for error in chain {
+        if let Some(codec) = error.downcast_ref::<CodecError>() {
+            match codec {
+                CodecError::FrameTooLarge { .. } | CodecError::TruncatedFrame => return true,
+                CodecError::Io(io) if is_io_disconnect(io) => return true,
+                CodecError::Io(_) => {}
+                CodecError::Protocol(ProtocolError::UnsupportedVersion(_)) => {}
+                CodecError::Protocol(_) => return true,
+            }
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            if is_io_disconnect(io) {
+                return true;
             }
         }
     }
@@ -70,12 +102,42 @@ mod tests {
         is_connection_closed(std::iter::once(error))
     }
 
+    fn check_non_tunnel(error: &(dyn StdError + 'static)) -> bool {
+        is_non_tunnel_traffic(std::iter::once(error))
+    }
+
     #[test]
     fn detects_common_disconnect_errors() {
         assert!(check(&std::io::Error::from(ErrorKind::ConnectionReset)));
         assert!(check(&std::io::Error::from(ErrorKind::BrokenPipe)));
         assert!(check(&std::io::Error::from(ErrorKind::UnexpectedEof)));
         assert!(!check(&std::io::Error::from(ErrorKind::TimedOut)));
+    }
+
+    #[test]
+    fn detects_non_tunnel_traffic() {
+        assert!(check_non_tunnel(&CodecError::FrameTooLarge {
+            observed: 0x4745_5420,
+            max: 4096
+        }));
+        assert!(check_non_tunnel(&CodecError::TruncatedFrame));
+        assert!(check_non_tunnel(&CodecError::Protocol(
+            ProtocolError::UnknownTag(0xAA)
+        )));
+        assert!(check_non_tunnel(&CodecError::Io(std::io::Error::from(
+            ErrorKind::ConnectionReset
+        ))));
+        assert!(check_non_tunnel(&std::io::Error::from(
+            ErrorKind::UnexpectedEof
+        )));
+
+        // 版本不匹配说明对方是 Loach 客户端，只是版本不同，必须作为异常提示。
+        assert!(!check_non_tunnel(&CodecError::Protocol(
+            ProtocolError::UnsupportedVersion(2)
+        )));
+        assert!(!check_non_tunnel(&CodecError::Io(std::io::Error::from(
+            ErrorKind::TimedOut
+        ))));
     }
 
     #[test]

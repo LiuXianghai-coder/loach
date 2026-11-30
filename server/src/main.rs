@@ -1,19 +1,26 @@
 //! Loach 服务端入口：监听端口、处理会话并支持优雅停机。
 
 use std::{
-    env, future::Future, net::SocketAddr, path::PathBuf, process, sync::Arc, time::Duration,
+    env,
+    future::Future,
+    net::SocketAddr,
+    path::PathBuf,
+    process,
+    sync::{Arc, Once},
+    time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use loach_common::{
     cli::{CliError, ColorChoice, Options},
     codec::TunnelCodec,
     crypto::Authenticator,
-    protocol::{Message, TargetAddr},
+    protocol::{Handshake, MAX_FRAME_LENGTH, MAX_HANDSHAKE_FRAME_LENGTH, Message, TargetAddr},
 };
 use loach_server::{config::ServerConfig, dns, icmp, relay, session};
 use tokio::{
+    io::AsyncRead,
     net::{TcpListener, TcpStream},
     signal,
     task::JoinSet,
@@ -185,6 +192,76 @@ where
     Ok(())
 }
 
+/// 读取并解析首个帧，要求它必须是握手帧。
+///
+/// 返回 `Ok(None)` 表示对端发来的不是 Loach 隧道协议（端口扫描、
+/// HTTP/TLS 误连、客户端地址/端口配置错误等）：这类连接在建立会话之前
+/// 就结束了，不属于会话异常，调用方直接关闭即可。
+async fn read_handshake<T>(
+    framed: &mut Framed<T, TunnelCodec>,
+    peer: SocketAddr,
+    connect_timeout: Duration,
+) -> Result<Option<Handshake>>
+where
+    T: AsyncRead + Unpin,
+{
+    debug!(%peer, "等待握手帧");
+    let first = match timeout(connect_timeout, framed.next()).await {
+        Ok(Some(Ok(message))) => message,
+        Ok(Some(Err(error))) => {
+            let error = anyhow::Error::new(error);
+            if loach_common::error::is_non_tunnel_traffic(error.chain()) {
+                log_non_tunnel(peer, &loach_common::error::format_chain(error.chain()));
+                return Ok(None);
+            }
+            return Err(error).context("failed to decode handshake");
+        }
+        Ok(None) => {
+            debug!(%peer, "连接在握手前关闭");
+            return Ok(None);
+        }
+        Err(_) => {
+            debug!(
+                %peer,
+                timeout_secs = connect_timeout.as_secs(),
+                "等待握手超时，关闭连接"
+            );
+            return Ok(None);
+        }
+    };
+
+    match first {
+        Message::Handshake(handshake) => Ok(Some(handshake)),
+        Message::Data(_) => {
+            log_non_tunnel(peer, "首帧是数据帧而不是握手帧");
+            Ok(None)
+        }
+        Message::Close => {
+            log_non_tunnel(peer, "首帧是关闭帧而不是握手帧");
+            Ok(None)
+        }
+    }
+}
+
+/// 记录一次非隧道协议连接。
+///
+/// 公网端口被扫描时这类连接可能非常多，因此只在进程内第一次出现时用
+/// `warn` 提示，之后降级为 `debug`，避免刷屏。
+fn log_non_tunnel(peer: SocketAddr, reason: &str) {
+    static WARNED: Once = Once::new();
+    let mut first = false;
+    WARNED.call_once(|| first = true);
+    if first {
+        warn!(
+            %peer,
+            %reason,
+            "检测到非 Loach 隧道流量，连接已关闭（常见原因：公网端口被扫描、客户端地址/端口配置错误、或对端使用了 HTTP/TLS 协议）；后续同类连接只输出 debug 日志"
+        );
+    } else {
+        debug!(%peer, %reason, "非隧道流量，连接已关闭");
+    }
+}
+
 async fn handle_connection(
     socket: TcpStream,
     peer: SocketAddr,
@@ -197,18 +274,16 @@ async fn handle_connection(
         .set_nodelay(true)
         .context("failed to set TCP_NODELAY")?;
 
-    let mut framed = Framed::new(socket, TunnelCodec::new());
-    debug!(%peer, "等待握手帧");
-    let first = timeout(connect_timeout, framed.next())
-        .await
-        .context("timed out waiting for handshake")?
-        .context("connection closed before handshake")?
-        .context("failed to decode handshake")?;
-
-    let handshake = match first {
-        Message::Handshake(handshake) => handshake,
-        other => bail!("expected handshake frame, got {other:?}"),
+    let mut framed = Framed::new(
+        socket,
+        TunnelCodec::with_max_frame_length(MAX_HANDSHAKE_FRAME_LENGTH),
+    );
+    let Some(handshake) = read_handshake(&mut framed, peer, connect_timeout).await? else {
+        return Ok(());
     };
+    // 首帧确认是 Loach 握手后，放宽到数据帧的长度上限。
+    framed.codec_mut().set_max_frame_length(MAX_FRAME_LENGTH);
+
     debug!(
         %peer,
         target = %handshake.target,
@@ -375,6 +450,108 @@ mod tests {
             .unwrap();
 
         drop(second);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn rejects_non_tunnel_first_frame() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let mut framed = Framed::new(
+            server,
+            TunnelCodec::with_max_frame_length(MAX_HANDSHAKE_FRAME_LENGTH),
+        );
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+
+        let handshake = read_handshake(
+            &mut framed,
+            "127.0.0.1:1".parse().unwrap(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(handshake.is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_valid_handshake() {
+        let (client, server) = tokio::io::duplex(1024);
+        let mut client = Framed::new(client, TunnelCodec::new());
+        let mut framed = Framed::new(
+            server,
+            TunnelCodec::with_max_frame_length(MAX_HANDSHAKE_FRAME_LENGTH),
+        );
+
+        let target: TargetAddr = "example.com:443".parse().unwrap();
+        let authenticator = Authenticator::new("secret").unwrap();
+        let mut signed = BytesMut::new();
+        target.encode(&mut signed).unwrap();
+        let token = authenticator.sign(&signed);
+        client
+            .send(Message::Handshake(Handshake::new(
+                target.clone(),
+                Bytes::copy_from_slice(&token),
+            )))
+            .await
+            .unwrap();
+
+        let handshake = read_handshake(
+            &mut framed,
+            "127.0.0.1:1".parse().unwrap(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .expect("valid handshake should be accepted");
+        assert_eq!(handshake.target, target);
+        assert!(session::verify_handshake(&handshake, &authenticator));
+    }
+
+    #[tokio::test]
+    async fn keeps_serving_after_non_tunnel_connection() {
+        use std::io::ErrorKind;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let authenticator = Arc::new(Authenticator::new("secret").unwrap());
+
+        let server = tokio::spawn(serve(
+            listener,
+            Arc::clone(&authenticator),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            4,
+            None,
+            std::future::pending::<()>(),
+        ));
+
+        // 端口扫描/HTTP 探测：服务端应直接关闭连接，而不是计为会话异常。
+        let mut probe = TcpStream::connect(server_addr).await.unwrap();
+        probe.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut buffer = [0u8; 1];
+        match timeout(Duration::from_secs(2), probe.read(&mut buffer))
+            .await
+            .expect("probe connection should be closed")
+        {
+            Ok(0) => {}
+            Ok(read) => panic!("unexpected {read} bytes from closed probe connection"),
+            Err(error) => assert_eq!(error.kind(), ErrorKind::ConnectionReset),
+        }
+
+        // 之后的正常客户端仍能建立会话并连接目标主机。
+        let target = TargetAddr::from(upstream_addr);
+        let tunnel = open_tunnel(server_addr, target, &authenticator).await;
+        let (_upstream, _) = timeout(Duration::from_secs(2), upstream.accept())
+            .await
+            .expect("server should still accept tunnel sessions")
+            .unwrap();
+
+        drop(tunnel);
         server.abort();
         let _ = server.await;
     }

@@ -45,6 +45,8 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
             config.tun.name
         )
     })?;
+    debug!("loach_client config: {config}");
+
     let device_name = device
         .tun_name()
         .unwrap_or_else(|_| config.tun.name.clone());

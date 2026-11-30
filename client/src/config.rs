@@ -1,7 +1,7 @@
 //! 客户端配置解析与校验。
 
 use std::{fs, net::IpAddr, path::Path, str::FromStr};
-
+use std::fmt::{Display, Formatter};
 use anyhow::{Context, Result, bail};
 use loach_common::protocol::TargetAddr;
 use serde::Deserialize;
@@ -22,6 +22,12 @@ pub struct ClientConfig {
     pub route: RouteConfig,
     #[serde(default)]
     pub dns: DnsConfig,
+}
+
+impl Display for ClientConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Disp.val={val}", val = self.server)
+    }
 }
 
 /// DNS 解析位置。
@@ -59,6 +65,12 @@ pub struct ClientServerConfig {
     pub address: String,
     /// 与服务端共享的密钥。
     pub token: String,
+}
+
+impl Display for ClientServerConfig {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "({})", self.address)
+    }
 }
 
 /// TUN 虚拟网卡配置。

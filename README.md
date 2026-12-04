@@ -32,6 +32,7 @@ loach/
 │       │   ├── tun.rs          # (方案A) TUN 设备读写与用户态协议栈转换
 │       │   ├── icmp.rs         # ICMP Echo 拦截与转发
 │       │   ├── dns.rs          # DNS 查询拦截与服务端解析
+│       │   ├── dns_cache.rs    # 服务端 DNS 结果缓存（TTL + 文件持久化）
 │       │   ├── udp.rs          # 通用 UDP 会话表与数据报代理
 │       │   ├── packet.rs       # IP/UDP 校验和等报文工具
 │       │   └── tproxy.rs       # (方案B) Linux 透明代理与 SO_ORIGINAL_DST 提取
@@ -230,6 +231,23 @@ filter_aaaa = true
 > UDP 流量按通用 UDP 代理处理。服务端解析模式下，客户端自身连接服务端使用启动
 > 时缓存的地址，不再重新解析 DNS。
 
+## DNS 结果缓存
+`dns.mode = "server"` 时默认会把服务端解析出的 A/AAAA 结果缓存在本地：命中时
+客户端直接合成应答，不再为每条查询打开隧道；过期后自动重新向服务端查询。
+
+- 缓存遵守 DNS 应答中的 TTL（单条最长 24 小时），只缓存 `NOERROR` 的单问题
+  A/AAAA 应答；HTTPS/SVCB、TXT 等记录类型仍原样转发，不参与缓存。
+- 缓存键为 `(域名, A/AAAA)`，域名不区分大小写并忽略末尾的点。
+- `route.exclude_domains` 中的直连域名始终优先：启动时本地解析结果会删除并
+  覆盖同名的服务端缓存，保证这些域名拿到的是物理网络可达的地址。
+- 缓存文件缺省位于 `$XDG_CACHE_HOME/loach/dns.toml`（未设置时为
+  `~/.cache/loach/dns.toml`），Windows 下位于 `%LOCALAPPDATA%\loach\dns.toml`。
+  最多保留 4096 条，超出后淘汰最早过期的条目。可用 `[dns] cache_file` 指定其他
+  路径，或用 `cache = false` 关闭缓存。
+- 缓存文件损坏、版本不符或不存在时会自动从空缓存开始，不影响代理；异步写入
+  使用临时文件 + rename 原子替换，进程异常退出最多丢失一个刷新周期（10 秒）
+  的更新。
+
 ## IPv6 支持
 拦截层现已支持 IPv6，与 IPv4 共用同一套隧道：
 
@@ -314,6 +332,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] UDP 数据报代理（QUIC 等，含会话表与空闲回收）
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
 - [x] 服务端 DNS 模式下的 AAAA 过滤（可选；IPv6 代理已支持，通常不需要开启）
+- [x] 服务端 DNS 结果本地缓存（TTL、文件持久化、直连域名优先）
 - [x] IPv6 代理（`tun.ipv6_address` + IPv6 TUN 路由，TCP/UDP/DNS/ICMP 全链路）
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
 - [x] 服务端识别并忽略非隧道流量（端口扫描、HTTP/TLS 误连）

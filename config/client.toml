@@ -42,3 +42,10 @@ mode = "client"
 # 仅 mode = "server" 时生效：对 AAAA 查询直接返回空应答（NOERROR/无记录），
 # 让双栈应用回退到 IPv4。启用 IPv6（配置 tun.ipv6_address）后通常不需要开启。
 # filter_aaaa = true
+# 仅 mode = "server" 时生效：缓存服务端解析出的 A/AAAA 结果。
+# 缓存遵守 DNS 应答中的 TTL，命中时客户端直接应答，不再经过隧道。
+# cache = true
+# 缓存文件路径；缺省为 $XDG_CACHE_HOME/loach/dns.toml（Linux，
+# 未设置 XDG_CACHE_HOME 时为 ~/.cache/loach/dns.toml）
+# 或 %LOCALAPPDATA%\loach\dns.toml（Windows）。
+# cache_file = "/path/to/loach-dns.toml"

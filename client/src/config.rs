@@ -47,7 +47,7 @@ pub enum DnsMode {
 }
 
 /// DNS 配置。
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfig {
     /// 解析位置：`client`（本地）或 `server`（服务端）。
@@ -60,6 +60,27 @@ pub struct DnsConfig {
     /// 会自然回退到 IPv4。
     #[serde(default)]
     pub filter_aaaa: bool,
+    /// 是否缓存服务端解析结果，仅 `mode = "server"` 时生效。
+    ///
+    /// 缓存遵守 DNS 应答中的 TTL：命中时客户端直接合成 A/AAAA 应答，不再
+    /// 经过隧道；过期后重新向服务端查询。`route.exclude_domains` 中的直连
+    /// 域名始终优先于缓存。
+    #[serde(default = "default_dns_cache")]
+    pub cache: bool,
+    /// 缓存文件路径；缺省使用系统缓存目录。
+    #[serde(default)]
+    pub cache_file: Option<String>,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            mode: DnsMode::default(),
+            filter_aaaa: false,
+            cache: default_dns_cache(),
+            cache_file: None,
+        }
+    }
 }
 
 /// 多路复用配置。
@@ -202,6 +223,11 @@ impl ClientConfig {
         self.route
             .normalized_exclude_domains()
             .context("invalid route.exclude_domains")?;
+        if let Some(cache_file) = &self.dns.cache_file {
+            if cache_file.trim().is_empty() {
+                bail!("dns.cache_file must not be empty");
+            }
+        }
         if self.mux.connections == 0 || self.mux.connections > MAX_MUX_CONNECTIONS {
             bail!(
                 "mux.connections must be in 1..={MAX_MUX_CONNECTIONS}, got {}",
@@ -220,6 +246,10 @@ impl ClientConfig {
 
 fn default_mux_connections() -> usize {
     DEFAULT_MUX_CONNECTIONS
+}
+
+fn default_dns_cache() -> bool {
+    true
 }
 
 fn default_mux_streams() -> usize {
@@ -316,6 +346,32 @@ filter_aaaa = false
         assert_eq!(config.route.exclude, ["127.0.0.0/8"]);
         assert_eq!(config.dns.mode, DnsMode::Client);
         assert!(!config.dns.filter_aaaa);
+        assert!(config.dns.cache);
+        assert_eq!(config.dns.cache_file, None);
+    }
+
+    #[test]
+    fn parses_dns_cache_options() {
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\ncache = false\ncache_file = \"/tmp/loach-dns.toml\"",
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert!(!config.dns.cache);
+        assert_eq!(
+            config.dns.cache_file.as_deref(),
+            Some("/tmp/loach-dns.toml")
+        );
+    }
+
+    #[test]
+    fn rejects_empty_dns_cache_file() {
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\ncache_file = \"  \"",
+        );
+        let error = ClientConfig::parse(&text).unwrap_err();
+        assert!(error.to_string().contains("dns.cache_file"));
     }
 
     #[test]

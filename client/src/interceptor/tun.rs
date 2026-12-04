@@ -8,7 +8,9 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +21,8 @@ use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
+use super::dns::DirectDomains;
+use super::dns_cache::{DnsCache, default_cache_path};
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
 use crate::{
     config::{ClientConfig, DnsMode, parse_cidr},
@@ -67,6 +71,16 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         );
     }
     let _routes = install_routes(config, &device_name, &server_ips, &direct_addrs);
+    let cache = load_dns_cache(config, &direct_domains);
+    if let Some(cache) = &cache {
+        if let Some(path) = cache.path() {
+            info!(path = %path.display(), "服务端 DNS 缓存已启用");
+        }
+        spawn_cache_flush(Arc::clone(cache));
+    }
+    if config.dns.cache && config.dns.mode != DnsMode::Server {
+        debug!("dns.cache 仅在 dns.mode = \"server\" 时生效");
+    }
 
     let framed = device.into_framed();
     let (mut tun_sink, mut tun_stream) = framed.split();
@@ -117,6 +131,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     let filter_aaaa = config.dns.filter_aaaa;
     let direct_domains = Arc::new(direct_domains);
     let forward_direct = Arc::clone(&direct_domains);
+    let forward_cache = cache.clone();
     let forward_pool = Arc::clone(&pool);
     let forward_tun_tx = tun_tx.clone();
     let tun_mtu = usize::from(config.tun.mtu);
@@ -151,6 +166,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                             let pool = Arc::clone(&forward_pool);
                             let tun_tx = forward_tun_tx.clone();
                             let direct = Arc::clone(&forward_direct);
+                            let cache = forward_cache.clone();
                             tokio::spawn(async move {
                                 if let Err(error) = super::dns::forward(
                                     query,
@@ -159,6 +175,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                                     tun_mtu,
                                     filter_aaaa,
                                     &direct,
+                                    cache.as_deref(),
                                 )
                                 .await
                                 {
@@ -250,6 +267,40 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     info!(server = %config.server.address, "流量拦截已启动");
     accept_connections(tcp_listener, pool).await
+}
+
+/// 加载服务端 DNS 缓存；仅 `dns.mode = "server"` 且开启缓存时使用。
+///
+/// 直连域名的本地解析结果优先：加载后删除所有与 `route.exclude_domains`
+/// 匹配的缓存项，避免历史服务端地址覆盖本地结果。
+fn load_dns_cache(config: &ClientConfig, direct_domains: &DirectDomains) -> Option<Arc<DnsCache>> {
+    if !config.dns.cache || config.dns.mode != DnsMode::Server {
+        return None;
+    }
+    let path = config
+        .dns
+        .cache_file
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(default_cache_path);
+    let cache = DnsCache::load(Some(path));
+    cache.remove_matching(|name| direct_domains.matches(name));
+    Some(Arc::new(cache))
+}
+
+/// 定期把脏缓存写入文件；异常退出时最多丢失一个刷新周期的更新。
+fn spawn_cache_flush(cache: Arc<DnsCache>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(10));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(error) = cache.flush().await {
+                let error = loach_common::error::format_chain(error.chain());
+                warn!(%error, "写入 DNS 缓存失败");
+            }
+        }
+    });
 }
 
 fn build_configuration(config: &ClientConfig) -> Result<tun::Configuration> {
@@ -383,5 +434,31 @@ exclude = ["127.0.0.0/8"]
     async fn rejects_empty_server_resolution() {
         // `invalid:99999` 不是可解析的地址，解析应当失败。
         assert!(resolve_server("invalid:99999").await.is_err());
+    }
+
+    #[test]
+    fn skips_dns_cache_in_client_mode() {
+        // 默认配置是 client 模式；即使 cache 默认开启也不应创建缓存。
+        assert!(load_dns_cache(&sample_config(), &DirectDomains::default()).is_none());
+    }
+
+    #[test]
+    fn skips_dns_cache_when_disabled() {
+        let mut config = sample_config();
+        config.dns.mode = DnsMode::Server;
+        config.dns.cache = false;
+        assert!(load_dns_cache(&config, &DirectDomains::default()).is_none());
+    }
+
+    #[test]
+    fn loads_dns_cache_in_server_mode() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dns.toml");
+        let mut config = sample_config();
+        config.dns.mode = DnsMode::Server;
+        config.dns.cache_file = Some(path.display().to_string());
+
+        let cache = load_dns_cache(&config, &DirectDomains::default()).unwrap();
+        assert_eq!(cache.path(), Some(path.as_path()));
     }
 }

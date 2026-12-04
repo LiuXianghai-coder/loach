@@ -19,6 +19,8 @@ use tracing::{debug, warn};
 use super::packet::ones_complement_sum;
 use crate::mux::MuxPool;
 
+use super::dns_cache::DnsCache;
+
 /// 等待服务端 DNS 响应的超时时间。
 const DNS_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// 启动时解析直连域名的超时时间。
@@ -111,6 +113,14 @@ impl DirectDomains {
             .filter(|entry| domain_matches(&name, &entry.domain))
             .max_by_key(|entry| entry.domain.len())
             .map(|entry| entry.addresses.as_slice())
+    }
+
+    /// 判断域名是否属于某个直连域名（含子域名）。
+    pub fn matches(&self, name: &str) -> bool {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        self.entries
+            .iter()
+            .any(|entry| domain_matches(&name, &entry.domain))
     }
 }
 
@@ -266,8 +276,21 @@ fn question_end(payload: &[u8]) -> Option<usize> {
 }
 
 fn question_type(payload: &[u8]) -> Option<u16> {
+    question_type_and_class(payload).map(|(question_type, _)| question_type)
+}
+
+/// 读取第一个问题的 QTYPE 与 QCLASS；只支持单问题查询。
+fn question_type_and_class(payload: &[u8]) -> Option<(u16, u16)> {
     let end = question_end(payload)?;
-    Some(u16::from_be_bytes([payload[end - 4], payload[end - 3]]))
+    Some((
+        u16::from_be_bytes([payload[end - 4], payload[end - 3]]),
+        u16::from_be_bytes([payload[end - 2], payload[end - 1]]),
+    ))
+}
+
+/// DNS 响应头中的 RCODE（0 = NOERROR）。
+fn response_rcode(payload: &[u8]) -> Option<u8> {
+    payload.get(3).map(|flags| flags & 0x0f)
 }
 
 /// 构造「QR=1、RA=1、无记录」的 DNS 应答，保留原始 ID 与问题区。
@@ -288,16 +311,14 @@ fn empty_response(query: &DnsQuery) -> Option<Vec<u8>> {
     Some(response)
 }
 
-/// 用启动时本地解析出的地址构造 A/AAAA 应答。
+/// 用已知地址构造 A/AAAA 应答，`ttl` 为写入答案记录的存活时间。
 ///
-/// 只处理 QTYPE=A/AAAA、QCLASS=IN 的查询。解析结果中没有对应地址族时
-/// 返回「NOERROR、无记录」，既不会把查询交给服务端，也避免应用拿到未经
-/// 直连路由的地址。
-fn direct_response(query: &DnsQuery, addresses: &[IpAddr]) -> Option<Vec<u8>> {
+/// 只处理 QTYPE=A/AAAA、QCLASS=IN 的查询。地址列表中没有对应地址族时
+/// 返回「NOERROR、无记录」，避免应用拿到未经直连路由的地址。
+fn address_response(query: &DnsQuery, addresses: &[IpAddr], ttl: u32) -> Option<Vec<u8>> {
     let payload = &query.payload;
     let end = question_end(payload)?;
-    let question_type = u16::from_be_bytes([payload[end - 4], payload[end - 3]]);
-    let question_class = u16::from_be_bytes([payload[end - 2], payload[end - 1]]);
+    let (question_type, question_class) = question_type_and_class(payload)?;
     if question_class != DNS_CLASS_IN || !matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA) {
         return None;
     }
@@ -326,7 +347,7 @@ fn direct_response(query: &DnsQuery, addresses: &[IpAddr]) -> Option<Vec<u8>> {
         response.extend_from_slice(&[0xc0, 0x0c]); // 指向问题区的域名
         response.extend_from_slice(&question_type.to_be_bytes());
         response.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
-        response.extend_from_slice(&DIRECT_TTL.to_be_bytes());
+        response.extend_from_slice(&ttl.to_be_bytes());
         match addr {
             IpAddr::V4(ip) => {
                 response.extend_from_slice(&4u16.to_be_bytes());
@@ -452,6 +473,7 @@ pub async fn forward(
     mtu: usize,
     filter_aaaa: bool,
     direct_domains: &DirectDomains,
+    cache: Option<&DnsCache>,
 ) -> Result<()> {
     let question = loach_common::dns::question_name(&query.payload)
         .unwrap_or_else(|| "<invalid dns query>".to_owned());
@@ -481,7 +503,7 @@ pub async fn forward(
     // 直连域名：用启动时本地解析出的地址直接应答，避免把查询交给服务端后
     // 拿到无法直连的地址。只处理 A/AAAA 查询，其他类型仍按原逻辑转发。
     if let Some(addresses) = direct_domains.addresses_for(&question) {
-        if let Some(response) = direct_response(&query, addresses) {
+        if let Some(response) = address_response(&query, addresses, DIRECT_TTL) {
             match build_response(&query, &response) {
                 Some(packet) if packet.len() <= mtu => {
                     tun_tx
@@ -511,6 +533,48 @@ pub async fn forward(
         }
     }
 
+    // 缓存命中：直接用服务端上一次解析出的地址应答，省去一次隧道往返。
+    // 只处理 A/AAAA、QCLASS=IN 的单问题查询；其他类型仍原样转发。
+    if let Some(cache) = cache {
+        if let Some((question_type, question_class)) = question_type_and_class(&query.payload) {
+            if question_class == DNS_CLASS_IN && matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA)
+            {
+                if let Some(cached) = cache.lookup(&question, question_type) {
+                    if let Some(response) = address_response(&query, &cached.addresses, cached.ttl)
+                    {
+                        match build_response(&query, &response) {
+                            Some(packet) if packet.len() <= mtu => {
+                                tun_tx
+                                    .send(packet)
+                                    .context("failed to queue dns response")?;
+                                debug!(
+                                    server = %query.destination,
+                                    %question,
+                                    addresses = ?cached.addresses,
+                                    ttl = cached.ttl,
+                                    "DNS 缓存命中，已直接应答"
+                                );
+                                return Ok(());
+                            }
+                            Some(packet) => debug!(
+                                server = %query.destination,
+                                %question,
+                                len = packet.len(),
+                                mtu,
+                                "缓存的 DNS 应答超过 TUN MTU，改为请求服务端"
+                            ),
+                            None => debug!(
+                                server = %query.destination,
+                                %question,
+                                "缓存的 DNS 应答无效，改为请求服务端"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     debug!(
         server = %query.destination,
         port = query.destination_port,
@@ -531,6 +595,24 @@ pub async fn forward(
     match timeout(DNS_REPLY_TIMEOUT, framed.next()).await {
         Ok(Some(Ok(Message::Data(response)))) => {
             let answers = loach_common::dns::answer_addresses(&response);
+            // 只缓存 NOERROR 的 A/AAAA 查询结果；其他响应（如 NXDOMAIN）
+            // 仍每次回源，避免把临时故障固化在本地。
+            if let Some(cache) = cache {
+                if response_rcode(&response) == Some(0) {
+                    if let Some((question_type, question_class)) =
+                        question_type_and_class(&query.payload)
+                    {
+                        if question_class == DNS_CLASS_IN
+                            && matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA)
+                        {
+                            let records = loach_common::dns::answer_records(&response);
+                            if !records.is_empty() {
+                                cache.store(&question, question_type, &records);
+                            }
+                        }
+                    }
+                }
+            }
             match build_response(&query, &response) {
                 Some(packet) if packet.len() <= mtu => {
                     tun_tx
@@ -795,7 +877,8 @@ mod tests {
         let ipv4: IpAddr = "1.2.3.4".parse().unwrap();
         let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
 
-        let response = direct_response(&query_with_type(DNS_TYPE_A), &[ipv4, ipv6]).unwrap();
+        let response =
+            address_response(&query_with_type(DNS_TYPE_A), &[ipv4, ipv6], DIRECT_TTL).unwrap();
         assert_eq!(
             loach_common::dns::answer_addresses(&response),
             vec![ipv4],
@@ -807,7 +890,8 @@ mod tests {
         assert_eq!(flags & 0x0080, 0x0080, "RA");
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1, "ANCOUNT");
 
-        let response = direct_response(&query_with_type(DNS_TYPE_AAAA), &[ipv4, ipv6]).unwrap();
+        let response =
+            address_response(&query_with_type(DNS_TYPE_AAAA), &[ipv4, ipv6], DIRECT_TTL).unwrap();
         assert_eq!(
             loach_common::dns::answer_addresses(&response),
             vec![ipv6],
@@ -815,7 +899,7 @@ mod tests {
         );
 
         // 没有对应地址族时返回 NOERROR、无记录，而不是把查询交给服务端。
-        let response = direct_response(&query_with_type(DNS_TYPE_A), &[ipv6]).unwrap();
+        let response = address_response(&query_with_type(DNS_TYPE_A), &[ipv6], DIRECT_TTL).unwrap();
         assert!(loach_common::dns::answer_addresses(&response).is_empty());
         assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0, "ANCOUNT");
         assert_eq!(response[3] & 0x0f, 0, "NOERROR");
@@ -825,13 +909,13 @@ mod tests {
     fn ignores_non_address_queries_for_direct_domains() {
         let addresses = [IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))];
         // QTYPE=HTTPS(65)
-        assert!(direct_response(&query_with_type(65), &addresses).is_none());
+        assert!(address_response(&query_with_type(65), &addresses, DIRECT_TTL).is_none());
     }
 
     #[test]
     fn builds_valid_direct_response_packet() {
         let query = parse_query(&ipv4_query_packet()).unwrap();
-        let response = direct_response(&query, &["1.2.3.4".parse().unwrap()]).unwrap();
+        let response = address_response(&query, &["1.2.3.4".parse().unwrap()], DIRECT_TTL).unwrap();
         let packet = build_response(&query, &response).unwrap();
 
         assert_eq!(packet[9], UDP_PROTOCOL);

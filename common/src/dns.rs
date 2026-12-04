@@ -10,6 +10,8 @@ const HEADER_LEN: usize = 12;
 /// DNS 记录类型：A / AAAA。
 const TYPE_A: u16 = 1;
 const TYPE_AAAA: u16 = 28;
+/// IN 记录类。
+const CLASS_IN: u16 = 1;
 
 /// 常见的 DNS 配置文件；systemd-resolved 的上游服务器单独记录在其中。
 const DNS_CONFIG_PATHS: &[&str] = &[
@@ -94,11 +96,30 @@ pub fn question_name(message: &[u8]) -> Option<String> {
     })
 }
 
+/// DNS 应答中的一条 A / AAAA 地址记录。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerRecord {
+    pub address: IpAddr,
+    /// 记录自身的 TTL（秒）。
+    pub ttl: u32,
+}
+
 /// 提取 DNS 响应中的 A / AAAA 地址，用于日志核对解析结果。
 pub fn answer_addresses(message: &[u8]) -> Vec<IpAddr> {
-    let mut addresses = Vec::new();
+    answer_records(message)
+        .into_iter()
+        .map(|record| record.address)
+        .collect()
+}
+
+/// 提取 DNS 响应中的 A / AAAA 记录及其 TTL。
+///
+/// 只保留 QCLASS=IN 的记录；CNAME 等非地址记录会被跳过，但答案区中
+/// 随 CNAME 一起返回的 A/AAAA 仍会被提取。
+pub fn answer_records(message: &[u8]) -> Vec<AnswerRecord> {
+    let mut records = Vec::new();
     if message.len() < HEADER_LEN {
-        return addresses;
+        return records;
     }
     let questions = u16::from_be_bytes([message[4], message[5]]);
     let answers = u16::from_be_bytes([message[6], message[7]]);
@@ -107,11 +128,11 @@ pub fn answer_addresses(message: &[u8]) -> Vec<IpAddr> {
     for _ in 0..questions {
         offset = match skip_name(message, offset) {
             Some(end) => end,
-            None => return addresses,
+            None => return records,
         };
         offset = match offset.checked_add(4) {
             Some(end) if end <= message.len() => end,
-            _ => return addresses,
+            _ => return records,
         };
     }
 
@@ -125,25 +146,33 @@ pub fn answer_addresses(message: &[u8]) -> Vec<IpAddr> {
             break;
         };
         let record_type = u16::from_be_bytes([header[0], header[1]]);
+        let record_class = u16::from_be_bytes([header[2], header[3]]);
+        let ttl = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
         let rdata_len = usize::from(u16::from_be_bytes([header[8], header[9]]));
         offset += 10;
         let Some(rdata) = message.get(offset..offset.saturating_add(rdata_len)) else {
             break;
         };
-        match (record_type, rdata_len) {
-            (TYPE_A, 4) => addresses.push(IpAddr::V4(Ipv4Addr::new(
-                rdata[0], rdata[1], rdata[2], rdata[3],
-            ))),
-            (TYPE_AAAA, 16) => {
-                let octets: [u8; 16] = rdata.try_into().expect("length checked");
-                addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
+        if record_class == CLASS_IN {
+            match (record_type, rdata_len) {
+                (TYPE_A, 4) => records.push(AnswerRecord {
+                    address: IpAddr::V4(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3])),
+                    ttl,
+                }),
+                (TYPE_AAAA, 16) => {
+                    let octets: [u8; 16] = rdata.try_into().expect("length checked");
+                    records.push(AnswerRecord {
+                        address: IpAddr::V6(Ipv6Addr::from(octets)),
+                        ttl,
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         }
         offset += rdata_len;
     }
 
-    addresses
+    records
 }
 
 /// 跳过一个（可能使用压缩指针的）DNS 名称，返回其后的偏移。
@@ -248,6 +277,42 @@ domain example.com
         empty[5] = 1;
         empty[7] = 1;
         assert!(answer_addresses(&empty).is_empty());
+    }
+
+    #[test]
+    fn extracts_answer_records_with_ttl() {
+        let records = answer_records(&sample_response());
+        assert_eq!(
+            records,
+            vec![
+                AnswerRecord {
+                    address: "142.251.1.2".parse().unwrap(),
+                    ttl: 60,
+                },
+                AnswerRecord {
+                    address: "2001:db8::1".parse().unwrap(),
+                    ttl: 60,
+                },
+            ]
+        );
+        assert!(answer_records(&[]).is_empty());
+    }
+
+    #[test]
+    fn ignores_non_in_address_records() {
+        let mut message = sample_response();
+        // 第一条答案的 CLASS 从 IN(1) 改为 CH(3)：类型仍是 A，但不应被采纳。
+        let mut offset = skip_name(&message, HEADER_LEN).unwrap() + 4;
+        offset = skip_name(&message, offset).unwrap();
+        message[offset + 2..offset + 4].copy_from_slice(&3u16.to_be_bytes());
+        let records = answer_records(&message);
+        assert_eq!(
+            records,
+            vec![AnswerRecord {
+                address: "2001:db8::1".parse().unwrap(),
+                ttl: 60,
+            }]
+        );
     }
 
     #[test]

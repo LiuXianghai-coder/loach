@@ -11,6 +11,7 @@ use anyhow::Result;
 use crate::config::ClientConfig;
 
 mod dns;
+mod dns_cache;
 mod icmp;
 mod packet;
 mod route;

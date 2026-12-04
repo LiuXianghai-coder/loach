@@ -7,7 +7,7 @@
 //! 4. DNS、ICMP Echo 与通用 UDP 数据报在进入协议栈前拦截，经隧道转发。
 
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -31,6 +31,8 @@ use crate::{
 
 /// TCP 在 IP 头中的协议号。
 const TCP_PROTOCOL: u8 = 6;
+/// UDP 在 IP 头中的协议号。
+const UDP_PROTOCOL: u8 = 17;
 
 /// 读取 IPv4/IPv6 包头中的上层协议号。
 fn ip_protocol(packet: &[u8]) -> Option<u8> {
@@ -39,6 +41,74 @@ fn ip_protocol(packet: &[u8]) -> Option<u8> {
         Some(6) => packet.get(6).copied(),
         _ => None,
     }
+}
+
+/// IP 包中 TCP/UDP 的源/目的地址与端口，用于 debug 日志。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PacketFlow {
+    protocol: &'static str,
+    source: IpAddr,
+    source_port: u16,
+    destination: IpAddr,
+    destination_port: u16,
+}
+
+/// 解析 TCP/UDP 包的四元组；其他协议、分片或带扩展头的报文返回 `None`。
+fn packet_flow(packet: &[u8]) -> Option<PacketFlow> {
+    match packet.first().map(|byte| byte >> 4) {
+        Some(4) => packet_flow_ipv4(packet),
+        Some(6) => packet_flow_ipv6(packet),
+        _ => None,
+    }
+}
+
+fn packet_flow_ipv4(packet: &[u8]) -> Option<PacketFlow> {
+    if packet.len() < 20 {
+        return None;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    if header_len < 20 || packet.len() < header_len + 4 {
+        return None;
+    }
+    // 非首片分片没有完整的上层头部，端口不可信。
+    if u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff != 0 {
+        return None;
+    }
+    let protocol = match packet[9] {
+        TCP_PROTOCOL => "TCP",
+        UDP_PROTOCOL => "UDP",
+        _ => return None,
+    };
+    Some(PacketFlow {
+        protocol,
+        source: IpAddr::V4(Ipv4Addr::new(
+            packet[12], packet[13], packet[14], packet[15],
+        )),
+        source_port: u16::from_be_bytes([packet[header_len], packet[header_len + 1]]),
+        destination: IpAddr::V4(Ipv4Addr::new(
+            packet[16], packet[17], packet[18], packet[19],
+        )),
+        destination_port: u16::from_be_bytes([packet[header_len + 2], packet[header_len + 3]]),
+    })
+}
+
+fn packet_flow_ipv6(packet: &[u8]) -> Option<PacketFlow> {
+    // 暂时不处理带扩展头的 IPv6 报文。
+    if packet.len() < 40 + 4 {
+        return None;
+    }
+    let protocol = match packet[6] {
+        TCP_PROTOCOL => "TCP",
+        UDP_PROTOCOL => "UDP",
+        _ => return None,
+    };
+    Some(PacketFlow {
+        protocol,
+        source: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
+        source_port: u16::from_be_bytes([packet[40], packet[41]]),
+        destination: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?)),
+        destination_port: u16::from_be_bytes([packet[42], packet[43]]),
+    })
 }
 
 /// 启动 TUN 流量拦截，直到进程被终止。
@@ -149,6 +219,17 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                 Ok(packet) => {
                     packets += 1;
                     trace!(len = packet.len(), packets, "TUN -> netstack IP 包");
+                    if let Some(flow) = packet_flow(&packet) {
+                        debug!(
+                            protocol = flow.protocol,
+                            source = %flow.source,
+                            source_port = flow.source_port,
+                            destination = %flow.destination,
+                            destination_port = flow.destination_port,
+                            len = packet.len(),
+                            "发送 IP 包"
+                        );
+                    }
                     if packets == 1 {
                         debug!(len = packet.len(), "收到第一个 TUN IP 包");
                     }
@@ -422,6 +503,69 @@ exclude = ["127.0.0.0/8"]
 
         assert_eq!(ip_protocol(&[]), None);
         assert_eq!(ip_protocol(&[0x45]), None);
+    }
+
+    fn ipv4_packet(protocol: u8) -> Vec<u8> {
+        let mut packet = vec![0u8; 24];
+        packet[0] = 0x45;
+        packet[9] = protocol;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        packet[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        packet[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&80u16.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn parses_packet_flow() {
+        let flow = packet_flow(&ipv4_packet(TCP_PROTOCOL)).unwrap();
+        assert_eq!(
+            flow,
+            PacketFlow {
+                protocol: "TCP",
+                source: "10.0.0.1".parse().unwrap(),
+                source_port: 12345,
+                destination: "93.184.216.34".parse().unwrap(),
+                destination_port: 80,
+            }
+        );
+
+        let mut packet = vec![0u8; 44];
+        packet[0] = 0x60;
+        packet[6] = UDP_PROTOCOL;
+        packet[8..24].copy_from_slice(&"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
+        packet[24..40].copy_from_slice(&"2001:db8::53".parse::<Ipv6Addr>().unwrap().octets());
+        packet[40..42].copy_from_slice(&5353u16.to_be_bytes());
+        packet[42..44].copy_from_slice(&53u16.to_be_bytes());
+
+        assert_eq!(
+            packet_flow(&packet).unwrap(),
+            PacketFlow {
+                protocol: "UDP",
+                source: "fd00::1".parse().unwrap(),
+                source_port: 5353,
+                destination: "2001:db8::53".parse().unwrap(),
+                destination_port: 53,
+            }
+        );
+    }
+
+    #[test]
+    fn ignores_non_tcp_udp_and_fragments() {
+        assert!(packet_flow(&ipv4_packet(1)).is_none());
+
+        // 非首片分片的端口字段不可信。
+        let mut fragment = ipv4_packet(TCP_PROTOCOL);
+        fragment[7] = 1;
+        assert!(packet_flow(&fragment).is_none());
+
+        assert!(packet_flow(&[]).is_none());
+        assert!(packet_flow(&[0x45]).is_none());
+
+        let mut ipv6_icmp = vec![0u8; 44];
+        ipv6_icmp[0] = 0x60;
+        ipv6_icmp[6] = 58;
+        assert!(packet_flow(&ipv6_icmp).is_none());
     }
 
     #[tokio::test]

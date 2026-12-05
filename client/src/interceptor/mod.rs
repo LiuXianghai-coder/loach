@@ -10,6 +10,7 @@ use anyhow::Result;
 
 use crate::config::ClientConfig;
 
+mod capture;
 mod dns;
 mod dns_cache;
 mod icmp;

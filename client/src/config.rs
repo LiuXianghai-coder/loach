@@ -27,6 +27,8 @@ pub struct ClientConfig {
     pub dns: DnsConfig,
     #[serde(default)]
     pub mux: MuxConfig,
+    #[serde(default)]
+    pub capture: CaptureConfig,
 }
 
 impl Display for ClientConfig {
@@ -81,6 +83,19 @@ impl Default for DnsConfig {
             cache_file: None,
         }
     }
+}
+
+/// 抓包调试配置。
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureConfig {
+    /// tcpdump 风格过滤表达式，只影响 `debug` 级别的逐包日志。
+    ///
+    /// 支持协议、地址、端口、域名、进程与应用层协议过滤，例如
+    /// `tcp and port 443 and (process curl or domain example.com)`。
+    /// 为空时记录所有 TCP/UDP 包。进程过滤目前仅支持 Linux。
+    #[serde(default)]
+    pub filter: Option<String>,
 }
 
 /// 多路复用配置。
@@ -449,6 +464,19 @@ exclude_domains = ["{long_label}.com"]"#
     }
 
     #[test]
+    fn parses_capture_filter() {
+        let text = format!("{SAMPLE}\n[capture]\nfilter = \"tcp and port 443\"\n");
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(config.capture.filter.as_deref(), Some("tcp and port 443"));
+    }
+
+    #[test]
+    fn rejects_unknown_capture_fields() {
+        let text = format!("{SAMPLE}\n[capture]\nunknown = 1\n");
+        assert!(ClientConfig::parse(&text).is_err());
+    }
+
+    #[test]
     fn applies_defaults_for_optional_fields() {
         let config = ClientConfig::parse(
             r#"
@@ -467,6 +495,7 @@ address = "10.88.0.1/24"
         assert_eq!(config.route, RouteConfig::default());
         assert_eq!(config.dns, DnsConfig::default());
         assert_eq!(config.mux, MuxConfig::default());
+        assert_eq!(config.capture, CaptureConfig::default());
     }
 
     #[test]

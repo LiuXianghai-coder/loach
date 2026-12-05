@@ -33,6 +33,7 @@ loach/
 │       │   ├── icmp.rs         # ICMP Echo 拦截与转发
 │       │   ├── dns.rs          # DNS 查询拦截与服务端解析
 │       │   ├── dns_cache.rs    # 服务端 DNS 结果缓存（TTL + 文件持久化）
+│       │   ├── capture.rs      # tcpdump 风格抓包过滤与调试日志
 │       │   ├── udp.rs          # 通用 UDP 会话表与数据报代理
 │       │   ├── packet.rs       # IP/UDP 校验和等报文工具
 │       │   └── tproxy.rs       # (方案B) Linux 透明代理与 SO_ORIGINAL_DST 提取
@@ -278,6 +279,39 @@ filter_aaaa = true
 - IPv6 ICMP 的协议与报文构造已支持；需要在 `[tun]` 配置 `ipv6_address`，并把
   对应 IPv6 网段加入 `route.cidrs`。
 
+# 抓包调试
+`debug` 级别会逐包输出 TUN 拦截到的 TCP/UDP 四元组。机器上后台进程较多时，
+可以用 `[capture] filter` 按 tcpdump 风格表达式筛选，只记录关心的流量：
+
+```toml
+[capture]
+# 只记录 curl 访问 example.com 的 HTTPS 流量
+filter = "tcp and port 443 and process curl and domain example.com"
+```
+
+支持的条件：
+
+| 条件 | 说明 |
+| --- | --- |
+| `tcp` / `udp` / `icmp` | 传输层协议 |
+| `ip` / `ip6` | IP 版本 |
+| `host <ip>` / `net <cidr>` | 源或目的地址，可加 `src` / `dst` 前缀 |
+| `port <n>` / `portrange <a>-<b>` | 源或目的端口，可加 `src` / `dst` 前缀 |
+| `domain <name>` | 匹配该域名及其子域名 |
+| `process <name>` | 进程名（仅 Linux） |
+| `app dns\|tls\|http\|quic\|ssh` | 应用层协议 |
+
+`and`、`or`、`not` 与括号可以自由组合。命中的包在 `debug` 级别输出协议、
+源/目的地址与端口、进程（PID）、域名与应用层协议。
+
+- 域名优先从报文内容提取：DNS 问题名、TLS ClientHello 的 SNI、HTTP Host；
+  提取不到时用 `dns.mode = "server"` 的 DNS 缓存把目的 IP 反查成域名。
+- `process` 按 TCP/UDP 四元组读取 `/proc/net/{tcp,tcp6,udp,udp6}` 与
+  `/proc/*/fd`，按流缓存 10 秒、每 2 秒刷新 socket 表；当前仅 Linux 支持。
+- 应用层协议通过端口与首包特征识别（TLS `0x16 0x03`、HTTP 方法、DNS 头、
+  QUIC long header、SSH 端口）。
+- 过滤只影响日志，不改变哪些流量被代理。
+
 # 日志排查
 默认只输出 `info` 级别日志（启动、路由安装、会话错误等）。逐条 TCP 连接、UDP
 数据报、DNS 查询与 ICMP 请求的拦截日志属于 `debug`/`trace`，因此正常浏览时不会
@@ -333,6 +367,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
 - [x] 服务端 DNS 模式下的 AAAA 过滤（可选；IPv6 代理已支持，通常不需要开启）
 - [x] 服务端 DNS 结果本地缓存（TTL、文件持久化、直连域名优先）
+- [x] tcpdump 风格抓包过滤（域名/应用协议/Linux 进程归属）
 - [x] IPv6 代理（`tun.ipv6_address` + IPv6 TUN 路由，TCP/UDP/DNS/ICMP 全链路）
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
 - [x] 服务端识别并忽略非隧道流量（端口扫描、HTTP/TLS 误连）

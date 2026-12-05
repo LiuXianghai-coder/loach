@@ -96,6 +96,25 @@ impl DnsCache {
         self.store_at(name, qtype, records, now_unix());
     }
 
+    /// 返回当前缓存中解析到该地址的所有域名（去重）。
+    ///
+    /// 抓包过滤用它把目的 IP 反查成域名；只有 `dns.mode = "server"` 且
+    /// 地址仍在有效期内时才有结果。
+    pub fn domains_for(&self, address: IpAddr) -> Vec<String> {
+        let now = now_unix();
+        let entries = self.entries_read();
+        let mut domains: Vec<String> = Vec::new();
+        for ((name, _), entry) in entries.iter() {
+            if entry.expires_at > now
+                && entry.addresses.contains(&address)
+                && !domains.contains(name)
+            {
+                domains.push(name.clone());
+            }
+        }
+        domains
+    }
+
     /// 删除所有域名满足 `predicate` 的条目。
     ///
     /// 启动时用它清除与 `route.exclude_domains` 冲突的服务端缓存，
@@ -507,6 +526,18 @@ mod tests {
         );
         let hit = cache.lookup_at("example.com", DNS_TYPE_A, 1_000).unwrap();
         assert_eq!(hit.ttl, 60);
+    }
+
+    #[test]
+    fn reverse_looks_up_domains_by_address() {
+        let cache = DnsCache::disabled();
+        cache.store("example.com", DNS_TYPE_A, &[record("1.2.3.4", 60)]);
+        cache.store("other.example", DNS_TYPE_A, &[record("1.2.3.4", 60)]);
+
+        let mut domains = cache.domains_for("1.2.3.4".parse().unwrap());
+        domains.sort();
+        assert_eq!(domains, ["example.com", "other.example"]);
+        assert!(cache.domains_for("5.6.7.8".parse().unwrap()).is_empty());
     }
 
     #[test]

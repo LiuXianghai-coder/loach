@@ -17,7 +17,11 @@ use tokio::{
 use tokio_util::{codec::Framed, sync::CancellationToken};
 use tracing::{debug, trace};
 
-const RELAY_BUFFER_SIZE: usize = 16 * 1024;
+/// 单次转发读取的字节数。
+///
+/// 较大的块可以减少每帧的编解码、flush 与定时器开销；yamux 的发送单元也
+/// 同步调到 64 KiB。
+const RELAY_BUFFER_SIZE: usize = 64 * 1024;
 /// 尽力发送 Close 帧的超时时间，避免隧道背压时任务无法退出。
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -84,6 +88,7 @@ where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let target = self.target;
+        let started = std::time::Instant::now();
         let (mut tunnel_sink, mut tunnel_stream) = self.framed.split();
         let (mut local_read, mut local_write) = tokio::io::split(local);
         let cancel = CancellationToken::new();
@@ -207,6 +212,7 @@ where
             %target,
             local_to_tunnel = local_to_tunnel_bytes,
             tunnel_to_local = tunnel_to_local_bytes,
+            elapsed = ?started.elapsed(),
             "本地流 <-> 隧道双向转发结束"
         );
         Ok(())

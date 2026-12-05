@@ -543,12 +543,19 @@ where
     info!(%peer, target = %handshake.target, "会话已建立");
 
     debug!(%peer, target = %handshake.target, "开始双向转发");
+    let started = std::time::Instant::now();
     let stats = match relay::relay(framed, upstream, context.idle_timeout).await {
         Ok(stats) => stats,
         Err(error) if loach_common::error::is_connection_closed(error.chain()) => {
             // 客户端取消请求、目标主机提前关闭等都属正常结束，不算会话异常。
             let error = loach_common::error::format_chain(error.chain());
-            debug!(%peer, target = %handshake.target, %error, "会话因对端断开而结束");
+            debug!(
+                %peer,
+                target = %handshake.target,
+                elapsed = ?started.elapsed(),
+                %error,
+                "会话因对端断开而结束"
+            );
             return Ok(());
         }
         Err(error) => {
@@ -559,6 +566,7 @@ where
         %peer,
         sent = stats.client_to_upstream,
         received = stats.upstream_to_client,
+        elapsed = ?started.elapsed(),
         "会话已关闭"
     );
     Ok(())

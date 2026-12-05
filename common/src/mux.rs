@@ -178,6 +178,8 @@ pub fn yamux_config(max_streams: usize) -> Config {
     );
     let mut config = Config::default();
     config.set_max_num_streams(max_streams);
+    // 与转发层的 64 KiB 读块对齐，减少 yamux 数据帧数量和连接驱动的调度次数。
+    config.set_split_send_size(64 * 1024);
     config
 }
 

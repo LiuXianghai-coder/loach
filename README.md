@@ -333,6 +333,20 @@ filter = "tcp and port 443 and process curl and domain example.com"
   QUIC long header、SSH 端口）。
 - 过滤只影响日志，不改变哪些流量被代理。
 
+# 性能调优
+- **TUN MTU 建议设为 9000**。TUN 是本地虚拟接口，报文不会直接进入物理链路；
+  较大的 MTU 能让本地应用与用户态协议栈之间使用更大的 TCP 段，显著减少每包
+  处理、校验和与 syscall 次数。默认与示例配置均为 9000，最小 1280；如遇少数
+  应用兼容性问题可回退到 1500。
+- 转发层每次读写 64 KiB，yamux 的 `split_send_size` 也是 64 KiB，减少帧头、
+  flush 与连接驱动调度开销。
+- 大流量排查时避免 `RUST_LOG=...=trace` 或 `[capture] per_packet = true`：
+  逐包日志会同步格式化并写 stdout，明显拖慢 TUN 处理。
+- 跨境/高延迟链路下载大文件时，先确认客户端与服务端之间的实际带宽与 RTT
+  （例如 `iperf3`），并把 `ulimit -n`、`max_sessions` 与链路带宽一起评估。
+- Linux 上还可以进一步用支持 GSO/GRO 批处理的 TUN 实现（如 `tun-rs`）替换
+  当前逐包读写的 `tun`，在高吞吐场景下可显著减少 syscall 次数。
+
 # 日志排查
 默认只输出 `info` 级别日志（启动、路由安装、会话错误等）。逐条 TCP 连接、UDP
 数据报、DNS 查询与 ICMP 请求的拦截日志属于 `debug`/`trace`，因此正常浏览时不会

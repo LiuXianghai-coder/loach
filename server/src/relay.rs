@@ -13,7 +13,11 @@ use tokio::{
 use tokio_util::{codec::Framed, sync::CancellationToken};
 use tracing::{debug, trace};
 
-const RELAY_BUFFER_SIZE: usize = 16 * 1024;
+/// 单次转发读取的字节数。
+///
+/// 较大的块可以减少每帧的编解码、flush 与定时器开销；yamux 的发送单元也
+/// 同步调到 64 KiB。
+const RELAY_BUFFER_SIZE: usize = 64 * 1024;
 
 /// 一次会话的转发统计。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

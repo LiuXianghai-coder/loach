@@ -122,7 +122,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     let device_name = device
         .tun_name()
         .unwrap_or_else(|_| config.tun.name.clone());
-    info!(device = %device_name, mtu = config.tun.mtu, "TUN 设备已创建");
+    // Windows/wintun 会忽略配置的 MTU（实际为 65535），用户态协议栈必须使用
+    // 设备的真实 MTU，否则应用发出的大包会被丢弃。
+    let tun_mtu = device.mtu().unwrap_or(config.tun.mtu);
+    info!(device = %device_name, mtu = tun_mtu, "TUN 设备已创建");
 
     // 必须在安装 TUN 路由之前解析直连域名，否则系统解析器会把查询送进 TUN。
     let direct_domains =
@@ -152,13 +155,13 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     let (stack, runner, _udp_socket, tcp_listener) = StackBuilder::default()
         .enable_tcp(true)
-        .mtu(config.tun.mtu as usize)
+        .mtu(tun_mtu as usize)
         .stack_buffer_size(2048)
         .tcp_buffer_size(4096)
         .build()
         .context("failed to build userspace TCP/IP stack")?;
     let tcp_listener = tcp_listener.context("userspace stack did not create a TCP listener")?;
-    debug!(mtu = config.tun.mtu, "用户态 TCP/IP 栈已启动");
+    debug!(mtu = tun_mtu, "用户态 TCP/IP 栈已启动");
     if let Some(runner) = runner {
         tokio::spawn(async move {
             if let Err(error) = runner.await {
@@ -200,7 +203,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     let forward_cache = cache.clone();
     let forward_pool = Arc::clone(&pool);
     let forward_tun_tx = tun_tx.clone();
-    let tun_mtu = usize::from(config.tun.mtu);
+    let tun_mtu = usize::from(tun_mtu);
     tokio::spawn(async move {
         let mut packets = 0u64;
         let mut dropped_other = 0u64;

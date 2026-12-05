@@ -13,7 +13,12 @@ use std::{fs, net::IpAddr, path::Path, str::FromStr};
 pub const MIN_TUN_MTU: u16 = 1280;
 
 const DEFAULT_TUN_NAME: &str = "loach0";
-const DEFAULT_TUN_MTU: u16 = 1500;
+/// 默认 TUN MTU。
+///
+/// TUN 只是本地虚拟接口，报文不会直接进入物理链路。较大的 MTU 能让本地
+/// 应用与用户态协议栈之间使用更大的 TCP 段，显著减少每包处理和 syscall
+/// 次数；netstack-smoltcp 也建议虚拟设备使用 9000。
+const DEFAULT_TUN_MTU: u16 = 9000;
 
 /// 客户端完整配置。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -153,6 +158,10 @@ pub struct TunConfig {
     #[serde(default = "default_tun_name")]
     pub name: String,
     /// 虚拟网卡 MTU。
+    ///
+    /// TUN 是本地虚拟接口，报文不直接进入物理链路；建议使用 9000，让本地
+    /// 应用与用户态协议栈之间使用更大的 TCP 段，减少每包处理与 syscall 次数。
+    /// 最小 1280（IPv6 要求）。
     #[serde(default = "default_tun_mtu")]
     pub mtu: u16,
     /// 虚拟网卡地址，CIDR 格式，例如 `10.88.0.1/24`。

@@ -140,8 +140,12 @@ impl Capture {
             state.domains.truncate(MAX_FLOW_DOMAINS);
         }
 
-        let needs_process = self.filter.as_ref().is_some_and(Filter::needs_process);
-        if needs_process && !state.process_checked {
+        // Linux 下只要启用了过滤就解析进程，便于日志直接看出是哪个程序；
+        // 其他平台仅在表达式包含 process 时尝试（lookup 会返回 None）。
+        let resolve_process = self.filtered
+            && (cfg!(target_os = "linux")
+                || self.filter.as_ref().is_some_and(Filter::needs_process));
+        if resolve_process && !state.process_checked {
             state.process_checked = true;
             state.process = self.processes.lookup(parsed);
         }

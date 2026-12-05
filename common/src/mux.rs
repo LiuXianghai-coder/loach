@@ -18,9 +18,10 @@ use futures_io::{AsyncRead, AsyncWrite};
 use socket2::{SockRef, TcpKeepalive};
 use thiserror::Error;
 use tokio::{
-    io::{AsyncRead as TokioAsyncRead, AsyncWrite as TokioAsyncWrite, AsyncWriteExt},
+    io::{AsyncRead as TokioAsyncRead, AsyncReadExt, AsyncWrite as TokioAsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::{mpsc, oneshot},
+    time::timeout,
 };
 use tokio_util::compat::TokioAsyncReadCompatExt;
 use tracing::debug;
@@ -33,6 +34,45 @@ pub const MUX_MAGIC: [u8; 5] = *b"LOACH";
 
 /// 多路复用前言长度：魔数 + 协议版本。
 pub const MUX_PREFACE_LENGTH: usize = 6;
+
+/// 服务端前言长度：魔数 + 协议版本 + 能力位。
+pub const MUX_SERVER_PREFACE_LENGTH: usize = MUX_PREFACE_LENGTH + 1;
+
+/// 服务端具备 IPv6 出口。
+pub const MUX_CAP_IPV6: u8 = 0x01;
+
+/// 服务端在 mux 前言中声明的能力。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuxCapabilities {
+    bits: u8,
+}
+
+impl MuxCapabilities {
+    /// 不具备任何可选能力。
+    pub const fn none() -> Self {
+        Self { bits: 0 }
+    }
+
+    /// 声明具备 IPv6 出口。
+    pub const fn with_ipv6(self) -> Self {
+        Self {
+            bits: self.bits | MUX_CAP_IPV6,
+        }
+    }
+
+    /// 服务端是否具备 IPv6 出口。
+    pub const fn ipv6(self) -> bool {
+        self.bits & MUX_CAP_IPV6 != 0
+    }
+
+    fn from_bits(bits: u8) -> Self {
+        Self { bits }
+    }
+
+    fn bits(self) -> u8 {
+        self.bits
+    }
+}
 
 /// 每条隧道连接允许的最大逻辑 stream 数。
 ///
@@ -50,6 +90,8 @@ pub const DEFAULT_MUX_CONNECTIONS: usize = 4;
 pub const MAX_MUX_CONNECTIONS: usize = 64;
 
 const OPEN_REQUEST_BUFFER: usize = 32;
+/// 等待服务端返回能力前言的超时时间。
+const PREFACE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 隧道连接空闲多久后开始发送 TCP keepalive 探测。
 const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(60);
 /// 两次 keepalive 探测之间的间隔。
@@ -89,6 +131,27 @@ pub fn decode_preface(preface: &[u8]) -> Result<u8, PrefaceError> {
     Ok(version)
 }
 
+/// 生成服务端在读取客户端前言后返回的能力前言。
+pub fn encode_server_preface(capabilities: MuxCapabilities) -> [u8; MUX_SERVER_PREFACE_LENGTH] {
+    let mut preface = [0u8; MUX_SERVER_PREFACE_LENGTH];
+    preface[..MUX_MAGIC.len()].copy_from_slice(&MUX_MAGIC);
+    preface[MUX_MAGIC.len()] = PROTOCOL_VERSION;
+    preface[MUX_MAGIC.len() + 1] = capabilities.bits();
+    preface
+}
+
+/// 解析服务端能力前言。
+pub fn decode_server_preface(preface: &[u8]) -> Result<MuxCapabilities, PrefaceError> {
+    if preface.len() != MUX_SERVER_PREFACE_LENGTH || preface[..MUX_MAGIC.len()] != MUX_MAGIC[..] {
+        return Err(PrefaceError::InvalidMagic);
+    }
+    let version = preface[MUX_MAGIC.len()];
+    if version != PROTOCOL_VERSION {
+        return Err(PrefaceError::UnsupportedVersion(version));
+    }
+    Ok(MuxCapabilities::from_bits(preface[MUX_MAGIC.len() + 1]))
+}
+
 /// 配置长连接：关闭 Nagle，并启用心跳较短的 TCP keepalive。
 ///
 /// yamux 本身会在有数据往来时测量 RTT，但空闲连接不会主动探测；这里用
@@ -124,10 +187,11 @@ pub fn yamux_config(max_streams: usize) -> Config {
 /// 串行进入 yamux，避免多个任务同时可变借用同一个 `Connection`。
 pub struct MuxClient {
     requests: mpsc::Sender<OpenRequest>,
+    capabilities: MuxCapabilities,
 }
 
 impl MuxClient {
-    /// 发送前言并在 `socket` 上启动多路复用连接。
+    /// 发送前言、读取服务端能力前言并启动多路复用连接。
     pub async fn connect<T>(mut socket: T, max_streams: usize) -> Result<Self, MuxError>
     where
         T: TokioAsyncRead + TokioAsyncWrite + Unpin + Send + 'static,
@@ -138,6 +202,14 @@ impl MuxClient {
             .map_err(MuxError::Preface)?;
         socket.flush().await.map_err(MuxError::Preface)?;
 
+        let mut server_preface = [0u8; MUX_SERVER_PREFACE_LENGTH];
+        timeout(PREFACE_TIMEOUT, socket.read_exact(&mut server_preface))
+            .await
+            .map_err(|_| MuxError::PrefaceTimeout)?
+            .map_err(MuxError::ReadPreface)?;
+        let capabilities =
+            decode_server_preface(&server_preface).map_err(MuxError::ServerPreface)?;
+
         let connection = Connection::new(
             TokioAsyncReadCompatExt::compat(socket),
             yamux_config(max_streams),
@@ -145,7 +217,15 @@ impl MuxClient {
         );
         let (requests, receiver) = mpsc::channel(OPEN_REQUEST_BUFFER);
         tokio::spawn(drive(connection, receiver));
-        Ok(Self { requests })
+        Ok(Self {
+            requests,
+            capabilities,
+        })
+    }
+
+    /// 服务端在 mux 前言中声明的能力。
+    pub fn capabilities(&self) -> MuxCapabilities {
+        self.capabilities
     }
 
     /// 在连接上打开一条新的逻辑 stream。
@@ -192,6 +272,15 @@ pub enum MuxError {
     /// 发送前言失败。
     #[error("failed to write mux preface: {0}")]
     Preface(#[source] io::Error),
+    /// 读取服务端能力前言失败。
+    #[error("failed to read server mux preface (server may be an older version): {0}")]
+    ReadPreface(#[source] io::Error),
+    /// 等待服务端能力前言超时。
+    #[error("timed out waiting for server mux preface")]
+    PrefaceTimeout,
+    /// 服务端能力前言无效或版本不匹配。
+    #[error("invalid server mux preface: {0}")]
+    ServerPreface(#[source] PrefaceError),
     /// 连接已关闭，无法再打开 stream。
     #[error("mux connection closed")]
     Closed,
@@ -307,6 +396,20 @@ mod tests {
     }
 
     #[test]
+    fn server_preface_roundtrip() {
+        let capabilities = MuxCapabilities::none().with_ipv6();
+        let preface = encode_server_preface(capabilities);
+        assert_eq!(preface.len(), MUX_SERVER_PREFACE_LENGTH);
+        assert_eq!(decode_server_preface(&preface).unwrap(), capabilities);
+        assert!(capabilities.ipv6());
+        assert!(!MuxCapabilities::none().ipv6());
+        assert_eq!(
+            decode_server_preface(&[0u8; MUX_SERVER_PREFACE_LENGTH]),
+            Err(PrefaceError::InvalidMagic)
+        );
+    }
+
+    #[test]
     fn rejects_non_tunnel_preface() {
         assert_eq!(
             decode_preface(b"GET / ").unwrap_err(),
@@ -357,6 +460,11 @@ mod tests {
             let mut preface = [0u8; MUX_PREFACE_LENGTH];
             server_io.read_exact(&mut preface).await.unwrap();
             assert_eq!(decode_preface(&preface).unwrap(), PROTOCOL_VERSION);
+            server_io
+                .write_all(&encode_server_preface(MuxCapabilities::none().with_ipv6()))
+                .await
+                .unwrap();
+            server_io.flush().await.unwrap();
 
             let mut mux = MuxServer::new(TokioAsyncReadCompatExt::compat(server_io), 8);
             while let Some(stream) = mux.next_stream().await {

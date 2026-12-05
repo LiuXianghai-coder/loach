@@ -612,10 +612,16 @@ mod tests {
     async fn forwards_datagrams_through_mux_and_writes_reply_to_tun() {
         use loach_common::{
             codec::TunnelCodec,
-            mux::{MUX_PREFACE_LENGTH, MuxServer, decode_preface},
+            mux::{
+                MUX_PREFACE_LENGTH, MuxCapabilities, MuxServer, decode_preface,
+                encode_server_preface,
+            },
             protocol::PROTOCOL_VERSION,
         };
-        use tokio::{io::AsyncReadExt, net::TcpListener};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
         use tokio_util::{
             codec::Framed,
             compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
@@ -628,6 +634,11 @@ mod tests {
             let mut preface = [0u8; MUX_PREFACE_LENGTH];
             socket.read_exact(&mut preface).await.unwrap();
             assert_eq!(decode_preface(&preface).unwrap(), PROTOCOL_VERSION);
+            socket
+                .write_all(&encode_server_preface(MuxCapabilities::none().with_ipv6()))
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
 
             let mut mux = MuxServer::new(TokioAsyncReadCompatExt::compat(socket), 8);
             while let Some(stream) = mux.next_stream().await {

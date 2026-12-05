@@ -17,7 +17,10 @@ use loach_common::{
     cli::{CliError, ColorChoice, Options},
     codec::TunnelCodec,
     crypto::Authenticator,
-    mux::{MUX_PREFACE_LENGTH, MuxServer, PrefaceError, decode_preface},
+    mux::{
+        MUX_PREFACE_LENGTH, MuxCapabilities, MuxServer, PrefaceError, decode_preface,
+        encode_server_preface,
+    },
     protocol::{
         Handshake, MAX_FRAME_LENGTH, MAX_HANDSHAKE_FRAME_LENGTH, Message, PROTOCOL_VERSION,
         TargetAddr,
@@ -25,7 +28,7 @@ use loach_common::{
 };
 use loach_server::{config::ServerConfig, dns, icmp, relay, session, udp};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     signal,
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -90,6 +93,14 @@ async fn run(config: ServerConfig) -> Result<()> {
     let dns_upstream = config.dns.upstream_addr()?;
     debug!(?dns_upstream, "服务端 DNS 上游解析器");
 
+    let ipv6 = detect_ipv6_egress().await;
+    info!(ipv6, "服务端出站能力检测完成");
+    let capabilities = if ipv6 {
+        MuxCapabilities::none().with_ipv6()
+    } else {
+        MuxCapabilities::none()
+    };
+
     let context = SessionContext {
         authenticator,
         connect_timeout: Duration::from_secs(config.timeout.connect_secs),
@@ -97,6 +108,7 @@ async fn run(config: ServerConfig) -> Result<()> {
         dns_upstream,
         limiter: Arc::new(Semaphore::new(config.server.max_sessions)),
         max_streams: config.server.max_streams,
+        capabilities,
     };
     serve(
         listener,
@@ -105,6 +117,21 @@ async fn run(config: ServerConfig) -> Result<()> {
         shutdown_signal(),
     )
     .await
+}
+
+/// 检测服务端是否具备 IPv6 出口。
+///
+/// 只做路由查询（UDP connect 不会发送数据），启动开销很小；如果内核没有
+/// IPv6 地址或默认路由，会返回 `ENETUNREACH`。
+async fn detect_ipv6_egress() -> bool {
+    const PROBE: &str = "[2001:4860:4860::8888]:53";
+    let Ok(socket) = tokio::net::UdpSocket::bind("[::]:0").await else {
+        return false;
+    };
+    let Ok(target) = PROBE.parse::<SocketAddr>() else {
+        return false;
+    };
+    socket.connect(target).await.is_ok()
 }
 
 /// 所有 mux 连接共享的会话配置。
@@ -118,6 +145,8 @@ struct SessionContext {
     limiter: Arc<Semaphore>,
     /// 每条 mux 连接允许的最大 stream 数。
     max_streams: usize,
+    /// 在 mux 前言中返回给客户端的服务端能力。
+    capabilities: MuxCapabilities,
 }
 
 /// 接受 mux 连接并处理其中的 stream，直到 `shutdown` 完成。
@@ -356,6 +385,21 @@ async fn handle_connection(
 
     if !read_preface(&mut socket, peer, context.connect_timeout).await? {
         return Ok(());
+    }
+
+    // 版本 3 起，服务端在客户端前言之后返回能力前言，供客户端决定是否
+    // 代理 IPv6。必须紧跟在客户端前言之后、yamux 帧之前发送。
+    let server_preface = encode_server_preface(context.capabilities);
+    match timeout(context.connect_timeout, socket.write_all(&server_preface)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            debug!(%peer, %error, "发送服务端 mux 前言失败");
+            return Ok(());
+        }
+        Err(_) => {
+            debug!(%peer, "发送服务端 mux 前言超时");
+            return Ok(());
+        }
     }
 
     let socket = TokioAsyncReadCompatExt::compat(socket);
@@ -606,6 +650,7 @@ mod tests {
             dns_upstream: None,
             limiter: Arc::new(Semaphore::new(max_sessions)),
             max_streams: 8,
+            capabilities: MuxCapabilities::none().with_ipv6(),
         }
     }
 
@@ -744,20 +789,24 @@ mod tests {
             .expect("first stream should connect to the upstream")
             .unwrap();
 
-        // 连接上限已满：第二条 mux 连接不会被处理，也不应该连接上游。
-        let second_client = mux_client(server_addr).await;
-        let second = open_stream(&second_client, target, &authenticator).await;
+        // 连接上限已满：第二条 mux 连接不会被处理，客户端也拿不到服务端前言。
+        let mut second_client = tokio::spawn(mux_client(server_addr));
         assert!(
-            timeout(Duration::from_millis(200), upstream.accept())
+            timeout(Duration::from_millis(200), &mut second_client)
                 .await
                 .is_err(),
-            "server accepted more connections than max_connections allows"
+            "second mux connection should wait until a slot frees"
         );
 
         // 结束第一条连接后，服务端应继续处理排队的连接。
         drop(first);
         drop(first_client);
         drop(first_upstream);
+        let second_client = timeout(Duration::from_secs(2), second_client)
+            .await
+            .expect("queued connection should be accepted once a slot frees")
+            .unwrap();
+        let second = open_stream(&second_client, target, &authenticator).await;
         let (_second_upstream, _) = timeout(Duration::from_secs(2), upstream.accept())
             .await
             .expect("queued connection should be accepted once a slot frees")

@@ -33,8 +33,10 @@ use thiserror::Error;
 /// 当前协议版本。
 ///
 /// 版本 2 起，客户端与服务端之间使用 yamux 多路复用，握手帧运行在单条
-/// 逻辑 stream 内；版本 1 的「一条 TCP 一个会话」连接会在前言阶段被拒绝。
-pub const PROTOCOL_VERSION: u8 = 2;
+/// 逻辑 stream 内；版本 3 起，服务端在 mux 前言阶段返回自身能力（例如是否
+/// 具备 IPv6 出口），客户端据此决定是否代理 IPv6。旧版本连接会在前言阶段
+/// 被拒绝。
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// 单帧最大长度（外层长度前缀允许的最大值）。
 pub const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;

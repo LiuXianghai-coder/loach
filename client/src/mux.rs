@@ -19,11 +19,14 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use loach_common::{
     crypto::Authenticator,
-    mux::{MAX_MUX_CONNECTIONS, MAX_MUX_STREAMS, MuxClient, MuxStream},
+    mux::{
+        MAX_MUX_CONNECTIONS, MAX_MUX_STREAMS, MUX_SERVER_PREFACE_LENGTH, MuxCapabilities,
+        MuxClient, MuxStream, decode_server_preface, encode_preface,
+    },
     protocol::TargetAddr,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
     sync::{Mutex, Notify},
     time::timeout,
@@ -35,6 +38,8 @@ use crate::tunnel::Tunnel;
 
 /// 连接服务端单个地址的超时时间。
 const SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 等待服务端能力前言的超时时间。
+const PREFACE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 打开 stream 失败后的重试次数（例如恰好遇到连接关闭）。
 const MAX_OPEN_ATTEMPTS: usize = 2;
 
@@ -247,6 +252,35 @@ impl AsyncWrite for PooledStream {
     }
 }
 
+/// 探测服务端在 mux 前言中声明的能力。
+///
+/// 必须在安装 TUN 路由之前调用，此时连接走物理网络。任一服务端地址
+/// 成功返回能力即可；全部失败时返回 `None`。
+pub async fn probe_capabilities(server_addrs: &[SocketAddr]) -> Option<MuxCapabilities> {
+    for addr in server_addrs {
+        let Ok(Ok(mut stream)) = timeout(SERVER_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+        else {
+            continue;
+        };
+        if stream.write_all(&encode_preface()).await.is_err() {
+            continue;
+        }
+        if stream.flush().await.is_err() {
+            continue;
+        }
+        let mut preface = [0u8; MUX_SERVER_PREFACE_LENGTH];
+        match timeout(PREFACE_TIMEOUT, stream.read_exact(&mut preface)).await {
+            Ok(Ok(_)) => match decode_server_preface(&preface) {
+                Ok(capabilities) => return Some(capabilities),
+                Err(error) => debug!(%addr, %error, "服务端 mux 前言无效"),
+            },
+            Ok(Err(error)) => debug!(%addr, %error, "读取服务端 mux 前言失败"),
+            Err(_) => debug!(%addr, "读取服务端 mux 前言超时"),
+        }
+    }
+    None
+}
+
 async fn connect_server(server_addrs: &[SocketAddr]) -> Result<TcpStream> {
     let mut last_error = None;
     for addr in server_addrs {
@@ -279,7 +313,9 @@ mod tests {
     use futures_util::{SinkExt, StreamExt};
     use loach_common::{
         codec::TunnelCodec,
-        mux::{MUX_PREFACE_LENGTH, MuxServer, decode_preface},
+        mux::{
+            MUX_PREFACE_LENGTH, MuxCapabilities, MuxServer, decode_preface, encode_server_preface,
+        },
         protocol::{Message, PROTOCOL_VERSION},
     };
     use tokio::{
@@ -293,6 +329,30 @@ mod tests {
     };
 
     use super::*;
+
+    async fn send_server_preface(socket: &mut TcpStream) {
+        socket
+            .write_all(&encode_server_preface(MuxCapabilities::none().with_ipv6()))
+            .await
+            .unwrap();
+        socket.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probes_server_capabilities() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut preface = [0u8; MUX_PREFACE_LENGTH];
+            socket.read_exact(&mut preface).await.unwrap();
+            send_server_preface(&mut socket).await;
+        });
+
+        let capabilities = probe_capabilities(&[server_addr]).await.unwrap();
+        assert!(capabilities.ipv6());
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn pool_reuses_one_connection_for_multiple_streams() {
@@ -310,6 +370,7 @@ mod tests {
             let mut preface = [0u8; MUX_PREFACE_LENGTH];
             socket.read_exact(&mut preface).await.unwrap();
             assert_eq!(decode_preface(&preface).unwrap(), PROTOCOL_VERSION);
+            send_server_preface(&mut socket).await;
 
             let mut mux = MuxServer::new(TokioAsyncReadCompatExt::compat(socket), 8);
             while let Some(stream) = mux.next_stream().await {
@@ -384,6 +445,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut preface = [0u8; MUX_PREFACE_LENGTH];
             socket.read_exact(&mut preface).await.unwrap();
+            send_server_preface(&mut socket).await;
             let mut mux = MuxServer::new(TokioAsyncReadCompatExt::compat(socket), 8);
             while let Some(stream) = mux.next_stream().await {
                 drop(stream);
@@ -419,6 +481,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut preface = [0u8; MUX_PREFACE_LENGTH];
             socket.read_exact(&mut preface).await.unwrap();
+            send_server_preface(&mut socket).await;
 
             let mut mux = MuxServer::new(TokioAsyncReadCompatExt::compat(socket), 8);
             while let Some(stream) = mux.next_stream().await {

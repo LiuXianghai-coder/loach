@@ -148,7 +148,9 @@ max_sessions = 1024
   上限的 stream 会被 yamux 重置。
 - 隧道连接启用了 TCP keepalive（空闲 60 秒后每 20 秒探测一次）。连接断开时
   其上的 stream 会同时失败，客户端会从连接池移除该连接，后续会话自动重连。
-- 协议版本已升级为 2，旧版客户端与服务端不能互通；升级时请同时更新两端。
+- 协议版本已升级为 3：服务端在 mux 前言阶段返回自身能力（目前为是否具备
+  IPv6 出口），客户端据此决定是否代理 IPv6。旧版客户端与服务端不能互通，
+  升级时请同时更新两端。
 
 # UDP 代理
 TUN 上的 UDP 数据报（QUIC、游戏、普通 DNS 等）按「源地址、源端口、目标地址、
@@ -230,7 +232,8 @@ filter_aaaa = true
 
 `filter_aaaa = true` 时，客户端对 AAAA 查询不再请求服务端，而是直接返回
 `NOERROR`/无记录的应答；`getaddrinfo`、`ping`、浏览器等会自然使用 A 记录。
-该选项仅在 `mode = "server"` 时生效，且只过滤 QTYPE=AAAA 的查询。
+该选项仅在 `mode = "server"` 时生效，且只过滤 QTYPE=AAAA 的查询。服务端没有
+IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」）。
 
 > 注意：DNS over TCP（大响应回退）仍按普通 TCP 连接代理到原 DNS 服务器；其他
 > UDP 流量按通用 UDP 代理处理。服务端解析模式下，客户端自身连接服务端使用启动
@@ -261,16 +264,23 @@ filter_aaaa = true
 - 在 `route.cidrs` 中加入需要代理的 IPv6 网段，例如 `2000::/3`（全球单播）和
   `fc00::/7`（ULA）。不建议直接使用 `::/0`，否则链路本地（`fe80::/10`）和
   组播（`ff00::/8`）也会被路由进 TUN，可能影响邻居发现与 mDNS。
-- 服务端需要具备 IPv6 出口（TCP 连接、UDP 与 ICMP 探测都依赖系统的 IPv6
-  连通性）。
+- 服务端启动时会检测自身是否具备 IPv6 出口（通过 IPv6 UDP 路由查询完成，
+  不会实际发包），并在 mux 前言阶段告知客户端。
+- 如果服务端没有 IPv6 出口，客户端会**自动过滤 AAAA 查询**并**跳过 IPv6 TUN
+  地址与路由**，无需手动删除 `tun.ipv6_address` 或 `route.cidrs` 中的 IPv6
+  网段。`dns.mode = "client"` 时客户端拦截不到 DNS，无法过滤 AAAA，此时只会
+  跳过 IPv6 TUN，IPv6 流量将直接走物理网络。
+- 能力探测在安装 TUN 路由之前用物理网络完成。若探测失败（服务端不可达或版本
+  过旧），客户端按「服务端支持 IPv6」处理并输出警告。
 - 服务端地址、`route.exclude` 与 `route.exclude_domains` 中的 IPv6 地址都会
   自动安装绕过 TUN 的路由（Linux/Windows）；macOS 仍需手动配置。
 
 如果 `route.cidrs` 包含 IPv6 网段但没有配置可用的 `tun.ipv6_address`，客户端会
 跳过 IPv6 TUN 路由并输出 debug 日志，避免把 IPv6 流量送进没有地址的 TUN。
 
-启用 IPv6 后不再需要 `filter_aaaa`；如果仍希望应用只使用 IPv4，可以保留该选项
-（仅在 `dns.mode = "server"` 时生效）。
+服务端具备 IPv6 出口时不需要 `filter_aaaa`；如果仍希望应用只使用 IPv4，可以
+保留该选项（仅在 `dns.mode = "server"` 时生效）。服务端没有 IPv6 出口时，
+客户端会自动启用 AAAA 过滤。
 
 # ICMP（ping）支持
 客户端会拦截发往 TUN 的 ICMP Echo Request，通过隧道交给服务端，由服务端向真实目标发送 ICMP 请求并回传结果，因此 `ping` 反映的是「经代理链路」的真实可达性与 RTT。
@@ -380,6 +390,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] 服务端 DNS 结果本地缓存（TTL、文件持久化、直连域名优先）
 - [x] tcpdump 风格抓包过滤（域名/应用协议/Linux 进程归属）
 - [x] IPv6 代理（`tun.ipv6_address` + IPv6 TUN 路由，TCP/UDP/DNS/ICMP 全链路）
+- [x] 服务端 IPv6 能力协商；服务端无 IPv6 出口时客户端自动过滤 AAAA 并跳过 IPv6 TUN
 - [x] Linux 自动路由安装与清理（含服务端地址防回环、异常退出残留清理）
 - [x] 服务端识别并忽略非隧道流量（端口扫描、HTTP/TLS 误连）
 - [x] yamux 多路复用（连接池、单连接多 stream、DNS/ICMP 复用）

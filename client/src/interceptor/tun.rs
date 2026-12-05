@@ -68,6 +68,48 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     }
     let mut capture = super::capture::Capture::new(capture_filter, config.capture.per_packet);
 
+    // 服务端地址解析与能力探测必须在创建 TUN、安装路由之前完成：
+    // 此时 DNS 查询与到服务端的连接都走物理网络。
+    let server_addrs = resolve_server(&config.server.address).await?;
+    let server_ipv6 = match crate::mux::probe_capabilities(&server_addrs).await {
+        Some(capabilities) => {
+            debug!(ipv6 = capabilities.ipv6(), "服务端能力探测完成");
+            capabilities.ipv6()
+        }
+        None => {
+            warn!("无法探测服务端能力（连接失败或服务端版本过旧），按支持 IPv6 处理");
+            true
+        }
+    };
+
+    // 服务端没有 IPv6 出口时关闭客户端的 IPv6 代理，避免浏览器把资源
+    // 发往服务端无法到达的 IPv6 地址。
+    let mut adjusted = config.clone();
+    if !server_ipv6 {
+        let had_ipv6 = adjusted.tun.ipv6_address.is_some()
+            || adjusted.route.cidrs.iter().any(|cidr| cidr.contains(':'));
+        adjusted = disable_ipv6_proxying(adjusted);
+        if had_ipv6 {
+            info!("服务端没有 IPv6 出口，已跳过 IPv6 TUN 地址与路由");
+        }
+        if adjusted.dns.mode == DnsMode::Server {
+            info!("服务端没有 IPv6 出口，已自动过滤 AAAA 查询");
+        } else {
+            warn!(
+                "服务端没有 IPv6 出口，但 dns.mode = \"client\"，无法拦截 DNS 过滤 AAAA；\
+                 IPv6 流量已不再进入 TUN"
+            );
+        }
+        if parse_cidr(&adjusted.tun.address)
+            .map(|(address, _)| address.is_ipv6())
+            .unwrap_or(false)
+        {
+            warn!("tun.address 是 IPv6，但服务端没有 IPv6 出口；请改用 IPv4 TUN 地址");
+        }
+    }
+    let config = &adjusted;
+    let server_ips: Vec<IpAddr> = server_addrs.iter().map(|addr| addr.ip()).collect();
+
     let tun_configuration = build_configuration(config)?;
     let device = tun::create_as_async(&tun_configuration).with_context(|| {
         format!(
@@ -82,8 +124,6 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         .unwrap_or_else(|_| config.tun.name.clone());
     info!(device = %device_name, mtu = config.tun.mtu, "TUN 设备已创建");
 
-    let server_addrs = resolve_server(&config.server.address).await?;
-    let server_ips: Vec<IpAddr> = server_addrs.iter().map(|addr| addr.ip()).collect();
     // 必须在安装 TUN 路由之前解析直连域名，否则系统解析器会把查询送进 TUN。
     let direct_domains =
         super::dns::DirectDomains::resolve(&config.route.normalized_exclude_domains()?).await;
@@ -153,7 +193,8 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     if config.dns.filter_aaaa && !intercept_dns {
         warn!("dns.filter_aaaa 仅在 dns.mode = \"server\" 时生效");
     }
-    let filter_aaaa = config.dns.filter_aaaa;
+    // 服务端没有 IPv6 出口时自动过滤 AAAA，优先使用 IPv4。
+    let filter_aaaa = effective_filter_aaaa(config, server_ipv6);
     let direct_domains = Arc::new(direct_domains);
     let forward_direct = Arc::clone(&direct_domains);
     let forward_cache = cache.clone();
@@ -330,6 +371,18 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     info!(server = %config.server.address, "流量拦截已启动");
     accept_connections(tcp_listener, pool).await
+}
+
+/// 服务端没有 IPv6 出口时，关闭客户端的 IPv6 TUN 地址与路由。
+fn disable_ipv6_proxying(mut config: ClientConfig) -> ClientConfig {
+    config.tun.ipv6_address = None;
+    config.route.cidrs.retain(|cidr| !cidr.contains(':'));
+    config
+}
+
+/// 是否过滤 AAAA 查询：显式配置或服务端没有 IPv6 出口。
+fn effective_filter_aaaa(config: &ClientConfig, server_ipv6: bool) -> bool {
+    config.dns.filter_aaaa || !server_ipv6
 }
 
 /// 加载服务端 DNS 缓存；仅 `dns.mode = "server"` 且开启缓存时使用。
@@ -511,6 +564,40 @@ exclude = ["127.0.0.0/8"]
         config.dns.mode = DnsMode::Server;
         config.dns.cache = false;
         assert!(load_dns_cache(&config, &DirectDomains::default()).is_none());
+    }
+
+    #[test]
+    fn disables_ipv6_when_server_lacks_it() {
+        let config = ClientConfig::parse(
+            r#"
+[server]
+address = "127.0.0.1:8443"
+token = "secret"
+
+[tun]
+address = "10.88.0.1/24"
+ipv6_address = "fd00::1/64"
+
+[route]
+cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
+"#,
+        )
+        .unwrap();
+
+        let adjusted = disable_ipv6_proxying(config.clone());
+        assert_eq!(adjusted.tun.ipv6_address, None);
+        assert_eq!(adjusted.route.cidrs, vec!["0.0.0.0/0".to_owned()]);
+        assert_eq!(config.tun.ipv6_address.as_deref(), Some("fd00::1/64"));
+    }
+
+    #[test]
+    fn filters_aaaa_when_server_lacks_ipv6() {
+        let mut config = sample_config();
+        assert!(!effective_filter_aaaa(&config, true));
+        assert!(effective_filter_aaaa(&config, false));
+
+        config.dns.filter_aaaa = true;
+        assert!(effective_filter_aaaa(&config, true));
     }
 
     #[test]

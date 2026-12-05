@@ -53,6 +53,16 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         .map(super::capture::Filter::parse)
         .transpose()
         .context("invalid capture.filter")?;
+    // 必须在安装 TUN 路由前解析 host 主机名，否则本地 DNS 查询会进入 TUN。
+    let capture_filter = match capture_filter {
+        Some(filter) => Some(
+            filter
+                .resolve_hostnames()
+                .await
+                .context("failed to resolve capture.filter host")?,
+        ),
+        None => None,
+    };
     if let Some(expression) = capture_expression {
         debug!(filter = %expression, "抓包过滤规则已启用");
     }

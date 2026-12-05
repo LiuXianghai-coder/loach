@@ -52,7 +52,7 @@ mode = "client"
 
 [capture]
 # tcpdump 风格抓包过滤，只影响 debug 级别的逐包日志，不改变代理行为。
-# 支持 tcp/udp/icmp、ip/ip6、host/net/port/portrange、domain、process、app，
-# 以及 and/or/not 与括号；为空时记录所有 TCP/UDP 包。
+# 支持 tcp/udp/icmp、ip/ip6、host（IP 或主机名）、net、port/portrange、
+# domain、process、app，以及 and/or/not 与括号；为空时记录所有 TCP/UDP 包。
 # 进程过滤（process）目前仅在 Linux 生效。
 # filter = "tcp and port 443 and (process curl or domain example.com)"

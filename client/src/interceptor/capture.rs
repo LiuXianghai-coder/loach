@@ -20,8 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use loach_common::dns::question_name;
+use tokio::time::timeout;
 #[cfg(not(target_os = "linux"))]
 use tracing::warn;
 
@@ -32,6 +33,8 @@ use crate::config::{normalize_domain, parse_cidr};
 const FLOW_TTL: Duration = Duration::from_secs(10);
 /// 每个流最多保留的域名数。
 const MAX_FLOW_DOMAINS: usize = 8;
+/// 解析 `host <hostname>` 的超时时间。
+const HOST_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 认为使用 DNS 的端口（含 mDNS）。
 const DNS_PORTS: [u16; 2] = [53, 5353];
 
@@ -236,6 +239,13 @@ pub enum Direction {
     Destination,
 }
 
+/// `host` 的匹配目标：IP 直接使用，主机名在启动时解析成地址列表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostTarget {
+    Addresses(Vec<IpAddr>),
+    Name(String),
+}
+
 /// 解析后的过滤表达式。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Filter {
@@ -243,7 +253,7 @@ pub enum Filter {
     IpVersion(bool),
     Host {
         direction: Direction,
-        address: IpAddr,
+        target: HostTarget,
     },
     Net {
         direction: Direction,
@@ -287,11 +297,66 @@ impl Filter {
         Ok(filter)
     }
 
+    /// 把表达式中的 `host <hostname>` 解析成地址列表。
+    ///
+    /// 必须在安装 TUN 路由之前调用，否则本地 DNS 查询可能被送进 TUN。
+    /// 与 tcpdump 一样，只在启动时解析一次。
+    pub async fn resolve_hostnames(self) -> Result<Self> {
+        match self {
+            Filter::Host { direction, target } => {
+                let target = match target {
+                    HostTarget::Addresses(addresses) => HostTarget::Addresses(addresses),
+                    HostTarget::Name(name) => {
+                        let resolved = timeout(
+                            HOST_RESOLVE_TIMEOUT,
+                            tokio::net::lookup_host((name.as_str(), 0)),
+                        )
+                        .await
+                        .with_context(|| format!("解析 capture host `{name}` 超时"))?
+                        .with_context(|| format!("无法解析 capture host `{name}`"))?;
+                        let mut addresses: Vec<IpAddr> = Vec::new();
+                        for address in resolved {
+                            if !addresses.contains(&address.ip()) {
+                                addresses.push(address.ip());
+                            }
+                        }
+                        if addresses.is_empty() {
+                            bail!("capture host `{name}` 没有解析出任何地址");
+                        }
+                        HostTarget::Addresses(addresses)
+                    }
+                };
+                Ok(Filter::Host { direction, target })
+            }
+            Filter::And(left, right) => {
+                let left = Box::pin(left.resolve_hostnames()).await?;
+                let right = Box::pin(right.resolve_hostnames()).await?;
+                Ok(Filter::And(Box::new(left), Box::new(right)))
+            }
+            Filter::Or(left, right) => {
+                let left = Box::pin(left.resolve_hostnames()).await?;
+                let right = Box::pin(right.resolve_hostnames()).await?;
+                Ok(Filter::Or(Box::new(left), Box::new(right)))
+            }
+            Filter::Not(inner) => {
+                let inner = Box::pin(inner.resolve_hostnames()).await?;
+                Ok(Filter::Not(Box::new(inner)))
+            }
+            other => Ok(other),
+        }
+    }
+
     fn matches(&self, packet: &PacketContext<'_>) -> bool {
         match self {
             Filter::Protocol(protocol) => packet.protocol == *protocol,
             Filter::IpVersion(ipv6) => packet.ipv6 == *ipv6,
-            Filter::Host { direction, address } => direction.matches_ip(packet, *address),
+            Filter::Host { direction, target } => match target {
+                HostTarget::Addresses(addresses) => addresses
+                    .iter()
+                    .any(|address| direction.matches_ip(packet, *address)),
+                // 未经 resolve_hostnames 的表达式不应参与匹配。
+                HostTarget::Name(_) => false,
+            },
             Filter::Net {
                 direction,
                 network,
@@ -492,11 +557,21 @@ impl Parser {
     fn parse_host(&mut self, direction: Direction) -> Result<Filter> {
         let value = self
             .next()
-            .ok_or_else(|| anyhow::anyhow!("host 后缺少 IP 地址"))?;
-        let address = value
-            .parse()
-            .map_err(|_| anyhow::anyhow!("无效的 host 地址 `{value}`"))?;
-        Ok(Filter::Host { direction, address })
+            .ok_or_else(|| anyhow::anyhow!("host 后缺少 IP 地址或主机名"))?;
+        if value.contains('/') {
+            bail!("host `{value}` 不接受 CIDR，请使用 net");
+        }
+        let target = match value.parse() {
+            Ok(address) => HostTarget::Addresses(vec![address]),
+            Err(_) => {
+                let name = value.trim_end_matches('.').to_ascii_lowercase();
+                if name.is_empty() {
+                    bail!("host 后的主机名不能为空");
+                }
+                HostTarget::Name(name)
+            }
+        };
+        Ok(Filter::Host { direction, target })
     }
 
     fn parse_net(&mut self, direction: Direction) -> Result<Filter> {
@@ -1557,5 +1632,59 @@ mod tests {
                 .observe(&ipv4_tcp(&hello, 40000, 443), None)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn accepts_hostnames_in_host_expression() {
+        assert_eq!(
+            Filter::parse("host Example.COM.").unwrap(),
+            Filter::Host {
+                direction: Direction::Any,
+                target: HostTarget::Name("example.com".to_owned()),
+            }
+        );
+        assert_eq!(
+            Filter::parse("src host 1.2.3.4").unwrap(),
+            Filter::Host {
+                direction: Direction::Source,
+                target: HostTarget::Addresses(vec!["1.2.3.4".parse().unwrap()]),
+            }
+        );
+        assert!(Filter::parse("host 10.0.0.0/8").is_err());
+    }
+
+    #[tokio::test]
+    async fn resolves_hostname_targets() {
+        let resolved = Filter::parse("src host localhost")
+            .unwrap()
+            .resolve_hostnames()
+            .await
+            .unwrap();
+        match resolved {
+            Filter::Host {
+                target: HostTarget::Addresses(addresses),
+                ..
+            } => {
+                assert!(!addresses.is_empty());
+                assert!(addresses.iter().any(|address| address.is_loopback()));
+            }
+            _ => panic!("host should resolve to addresses"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_nested_expressions() {
+        let filter = Filter::parse("tcp and (src host 10.0.0.1 or dst host 93.184.216.34)")
+            .unwrap()
+            .resolve_hostnames()
+            .await
+            .unwrap();
+        assert!(filter.matches(&packet_context(
+            Protocol::Tcp,
+            "10.0.0.1",
+            12345,
+            "93.184.216.34",
+            443,
+        )));
     }
 }

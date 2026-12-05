@@ -295,7 +295,7 @@ filter = "tcp and port 443 and process curl and domain example.com"
 | --- | --- |
 | `tcp` / `udp` / `icmp` | 传输层协议 |
 | `ip` / `ip6` | IP 版本 |
-| `host <ip>` / `net <cidr>` | 源或目的地址，可加 `src` / `dst` 前缀 |
+| `host <ip\|hostname>` / `net <cidr>` | 源或目的地址，可加 `src` / `dst` 前缀 |
 | `port <n>` / `portrange <a>-<b>` | 源或目的端口，可加 `src` / `dst` 前缀 |
 | `domain <name>` | 匹配该域名及其子域名 |
 | `process <name>` | 进程名（仅 Linux） |
@@ -304,6 +304,10 @@ filter = "tcp and port 443 and process curl and domain example.com"
 `and`、`or`、`not` 与括号可以自由组合。命中的包在 `debug` 级别输出协议、
 源/目的地址与端口、进程（PID）、域名与应用层协议。
 
+- `host` 支持 IP 或主机名；主机名在安装 TUN 路由前用客户端本地 DNS 解析一次
+  （与 tcpdump 一致），解析出的所有 A/AAAA 地址都会参与匹配。解析失败会直接
+  报错退出。`dns.mode = "server"` 时服务端视角的地址可能与此不同，这种场景请
+  改用 `domain` 按域名匹配。
 - 域名优先从报文内容提取：DNS 问题名、TLS ClientHello 的 SNI、HTTP Host；
   提取不到时用 `dns.mode = "server"` 的 DNS 缓存把目的 IP 反查成域名。
 - `process` 按 TCP/UDP 四元组读取 `/proc/net/{tcp,tcp6,udp,udp6}` 与

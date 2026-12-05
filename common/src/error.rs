@@ -69,6 +69,8 @@ fn is_io_disconnect(error: &std::io::Error) -> bool {
             | ErrorKind::ConnectionAborted
             | ErrorKind::UnexpectedEof
             | ErrorKind::NotConnected
+            // yamux 在 stream/connection 已关闭时用 WriteZero 表示“无法写入”。
+            | ErrorKind::WriteZero
     )
 }
 
@@ -111,6 +113,8 @@ mod tests {
         assert!(check(&std::io::Error::from(ErrorKind::ConnectionReset)));
         assert!(check(&std::io::Error::from(ErrorKind::BrokenPipe)));
         assert!(check(&std::io::Error::from(ErrorKind::UnexpectedEof)));
+        // yamux 的 “connection is closed” 使用 WriteZero。
+        assert!(check(&std::io::Error::from(ErrorKind::WriteZero)));
         assert!(!check(&std::io::Error::from(ErrorKind::TimedOut)));
     }
 

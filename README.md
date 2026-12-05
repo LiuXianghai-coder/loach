@@ -131,7 +131,7 @@ max_streams = 256
 # 隧道连接上限、每条连接的 stream 上限、全局上游会话上限
 max_connections = 64
 max_streams = 256
-max_sessions = 256
+max_sessions = 1024
 ```
 
 - `mux.connections` 越大，单条 TCP 丢包造成的队头阻塞影响越小，但 fd 与握手开销
@@ -140,6 +140,10 @@ max_sessions = 256
   新建连接，达到 `mux.connections` 后新会话等待已有 stream 释放。
 - 服务端达到 `max_sessions` 时只拒绝新 stream，不会暂停 `accept`，也不会影响
   其他客户端；达到 `max_connections` 时暂停接受新的隧道连接。
+- `max_sessions` 按「每条打开的目标连接 / UDP 会话」计数，浏览器 keep-alive、
+  HTTP/3（QUIC）与后台进程会长期占用槽位。默认 1024，服务端进程的
+  `ulimit -n` 建议至少 4096；频繁看到「等待上游会话槽位超时」时优先调大该值。
+  资源受限的服务端可调小，但页面并发较高时可能出现资源加载失败。
 - 服务端的 `max_streams` 不应小于客户端的 `mux.max_streams`，否则超出服务端
   上限的 stream 会被 yamux 重置。
 - 隧道连接启用了 TCP keepalive（空闲 60 秒后每 20 秒探测一次）。连接断开时
@@ -304,6 +308,9 @@ filter = "tcp and port 443 and process curl and domain example.com"
 `and`、`or`、`not` 与括号可以自由组合。命中的包在 `debug` 级别输出协议、
 源/目的地址与端口、进程（PID）、域名与应用层协议。
 
+- 默认只在流的进程/域名/应用层协议首次发现或发生变化时输出 `debug`，同一
+  连接上的后续命中包降为 `trace`，避免下载大文件时逐包写日志拖慢 TUN 处理。
+  需要 tcpdump 式逐包输出时设置 `per_packet = true`。
 - `host` 支持 IP 或主机名；主机名在安装 TUN 路由前用客户端本地 DNS 解析一次
   （与 tcpdump 一致），解析出的所有 A/AAAA 地址都会参与匹配。解析失败会直接
   报错退出。`dns.mode = "server"` 时服务端视角的地址可能与此不同，这种场景请

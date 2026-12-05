@@ -44,10 +44,11 @@ pub struct Capture {
     flows: HashMap<FlowKey, FlowState>,
     processes: ProcessResolver,
     filtered: bool,
+    per_packet: bool,
 }
 
 impl Capture {
-    pub fn new(filter: Option<Filter>) -> Self {
+    pub fn new(filter: Option<Filter>, per_packet: bool) -> Self {
         #[cfg(not(target_os = "linux"))]
         if filter.as_ref().is_some_and(Filter::needs_process) {
             warn!("capture.filter 中的 process 目前仅支持 Linux，该条件不会匹配任何包");
@@ -57,12 +58,18 @@ impl Capture {
             filter,
             flows: HashMap::new(),
             processes: ProcessResolver::default(),
+            per_packet,
         }
     }
 
     /// 是否配置了过滤规则。
     pub fn filtered(&self) -> bool {
         self.filtered
+    }
+
+    /// 是否对每条命中的包都输出 `debug` 日志。
+    pub fn per_packet(&self) -> bool {
+        self.per_packet
     }
 
     /// 解析一个 IP 包；未配置过滤时返回所有 TCP/UDP 包，配置后只返回命中的包。
@@ -72,7 +79,8 @@ impl Capture {
             return None;
         }
 
-        let info = self.flow_info(FlowKey::new(&parsed), &parsed, cache);
+        let key = FlowKey::new(&parsed);
+        let info = self.flow_info(key, &parsed, cache);
         let context = PacketContext {
             protocol: parsed.protocol,
             ipv6: parsed.ipv6,
@@ -92,11 +100,28 @@ impl Capture {
             return None;
         }
 
+        // 只有流级元数据（进程/域名/应用层协议）变化时才值得输出 debug；
+        // 同一连接上的后续数据包降为 trace，避免下载大文件时刷屏拖慢 TUN。
+        let state_changed = {
+            let state = self
+                .flows
+                .get_mut(&key)
+                .expect("flow info was just inserted");
+            let changed = state.log_signature.as_ref().is_none_or(|(app, domains)| {
+                *app != info.app || domains.as_slice() != info.domains.as_slice()
+            });
+            if changed {
+                state.log_signature = Some((info.app, info.domains.clone()));
+            }
+            changed
+        };
+
         let (process, pid) = match info.process {
             Some(process) => (Some(process.name), Some(process.pid)),
             None => (None, None),
         };
         Some(CapturedPacket {
+            state_changed,
             protocol: parsed.protocol,
             source: parsed.source,
             source_port: parsed.source_port,
@@ -164,6 +189,8 @@ impl Capture {
 /// 命中过滤规则后用于日志的字段。
 #[derive(Debug, Clone)]
 pub struct CapturedPacket {
+    /// 该流的进程/域名/应用层协议是否发生了首次发现或变化。
+    pub state_changed: bool,
     pub protocol: Protocol,
     pub source: IpAddr,
     pub source_port: Option<u16>,
@@ -988,6 +1015,8 @@ struct FlowState {
     domains: Vec<String>,
     process: Option<ProcessInfo>,
     process_checked: bool,
+    /// 上一次输出 debug 日志时的流元数据，用于抑制重复的逐包日志。
+    log_signature: Option<(Option<AppProtocol>, Vec<String>)>,
     expires_at: Instant,
 }
 
@@ -998,6 +1027,7 @@ impl FlowState {
             domains: Vec::new(),
             process: None,
             process_checked: false,
+            log_signature: None,
             expires_at: now + FLOW_TTL,
         }
     }
@@ -1606,7 +1636,10 @@ mod tests {
             }],
         );
 
-        let mut capture = Capture::new(Some(Filter::parse("tcp and domain example.com").unwrap()));
+        let mut capture = Capture::new(
+            Some(Filter::parse("tcp and domain example.com").unwrap()),
+            false,
+        );
         let hit = capture
             .observe(&ipv4_tcp(b"", 40000, 443), Some(&cache))
             .unwrap();
@@ -1615,18 +1648,41 @@ mod tests {
 
     #[test]
     fn capture_without_filter_logs_only_tcp_udp() {
-        let mut capture = Capture::new(None);
+        let mut capture = Capture::new(None, false);
         assert!(capture.observe(&ipv4_tcp(b"", 1, 2), None).is_some());
         assert!(capture.observe(&ipv4_udp(b"", 1, 2), None).is_some());
         assert!(capture.observe(&ipv4_icmp(), None).is_none());
+        assert!(!capture.per_packet());
+    }
+
+    #[test]
+    fn suppresses_repeated_debug_logs_for_same_flow() {
+        let mut capture = Capture::new(None, false);
+        let packet = ipv4_tcp(b"hello", 40000, 443);
+        assert!(capture.observe(&packet, None).unwrap().state_changed);
+        assert!(!capture.observe(&packet, None).unwrap().state_changed);
+
+        // 同一连接上识别出 TLS/域名后，元数据再次变化。
+        let hello = tls_client_hello("secure.example.com");
+        let packet = ipv4_tcp(&hello, 40000, 443);
+        let changed = capture.observe(&packet, None).unwrap();
+        assert!(changed.state_changed);
+        assert_eq!(changed.app, Some(AppProtocol::Tls));
+        assert_eq!(changed.domains, vec!["secure.example.com".to_owned()]);
+    }
+
+    #[test]
+    fn per_packet_option_is_exposed() {
+        assert!(Capture::new(None, true).per_packet());
     }
 
     #[test]
     fn capture_matches_tls_sni() {
         let hello = tls_client_hello("secure.example.com");
-        let mut capture = Capture::new(Some(
-            Filter::parse("app tls and domain secure.example.com").unwrap(),
-        ));
+        let mut capture = Capture::new(
+            Some(Filter::parse("app tls and domain secure.example.com").unwrap()),
+            false,
+        );
         assert!(
             capture
                 .observe(&ipv4_tcp(&hello, 40000, 443), None)

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use bytes::{Bytes, BytesMut};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use loach_common::{
     codec::TunnelCodec,
     crypto::Authenticator,
@@ -170,10 +170,14 @@ where
                     }
                     Ok(Message::Close) => {
                         debug!(%target, bytes = total, "收到服务端 Close 帧，关闭本地写方向");
-                        match timeout(CLOSE_SEND_TIMEOUT, local_write.shutdown()).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => debug!(%target, %error, "关闭本地写方向失败"),
-                            Err(_) => debug!(%target, "关闭本地写方向超时"),
+                        // netstack 的 AsyncWrite::shutdown 只有在整条 TCP 连接
+                        // 进入 Closed（对端也发 FIN）后才返回 Ready；在这里
+                        // 等待会一直挂到超时。只驱动一次以发出 FIN，然后让
+                        // 读方向继续等待本地应用结束。
+                        match local_write.shutdown().now_or_never() {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => debug!(%target, %error, "关闭本地写方向失败"),
+                            None => debug!(%target, "已发起本地写方向关闭，等待对端结束"),
                         }
                         break;
                     }
@@ -244,6 +248,69 @@ mod tests {
             .unwrap();
         assert_eq!(tunnel.target().to_string(), "example.com:443");
 
+        server.await.unwrap();
+    }
+
+    /// 模拟 netstack 的流：读到 EOF，但 shutdown 要等到对端也关闭才完成。
+    struct PendingShutdown;
+
+    impl AsyncRead for PendingShutdown {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PendingShutdown {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_wait_for_local_shutdown_to_complete() {
+        let (tunnel_peer, tunnel_end) = tokio::io::duplex(8 * 1024);
+        let tunnel = Tunnel {
+            framed: Framed::new(tunnel_end, TunnelCodec::new()),
+            target: "example.com:80".parse().unwrap(),
+        };
+
+        let server = tokio::spawn(async move {
+            let mut framed = Framed::new(tunnel_peer, TunnelCodec::new());
+            framed.send(Message::Close).await.unwrap();
+            while let Some(frame) = framed.next().await {
+                if matches!(frame.unwrap(), Message::Close) {
+                    break;
+                }
+            }
+        });
+
+        // 旧实现会等待 shutdown 最长 5 秒；这里应在几百毫秒内结束。
+        timeout(Duration::from_millis(500), tunnel.relay(PendingShutdown))
+            .await
+            .expect("relay must not wait for the local shutdown to complete")
+            .unwrap();
         server.await.unwrap();
     }
 

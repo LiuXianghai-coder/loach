@@ -96,6 +96,13 @@ pub struct CaptureConfig {
     /// 为空时记录所有 TCP/UDP 包。进程过滤目前仅支持 Linux。
     #[serde(default)]
     pub filter: Option<String>,
+    /// 是否对每条命中的包都输出 `debug` 日志。
+    ///
+    /// 默认只在流的进程/域名/应用层协议发生变化时输出 `debug`，其余命中包
+    /// 降为 `trace`，避免大文件下载时逐包写日志拖慢 TUN 处理。需要 tcpdump
+    /// 式逐包输出时设为 `true`。
+    #[serde(default)]
+    pub per_packet: bool,
 }
 
 /// 多路复用配置。
@@ -465,9 +472,14 @@ exclude_domains = ["{long_label}.com"]"#
 
     #[test]
     fn parses_capture_filter() {
-        let text = format!("{SAMPLE}\n[capture]\nfilter = \"tcp and port 443\"\n");
+        let text =
+            format!("{SAMPLE}\n[capture]\nfilter = \"tcp and port 443\"\nper_packet = true\n");
         let config = ClientConfig::parse(&text).unwrap();
         assert_eq!(config.capture.filter.as_deref(), Some("tcp and port 443"));
+        assert!(config.capture.per_packet);
+
+        let config = ClientConfig::parse(&format!("{SAMPLE}\n[capture]\n")).unwrap();
+        assert!(!config.capture.per_packet);
     }
 
     #[test]

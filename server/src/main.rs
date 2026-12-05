@@ -530,11 +530,22 @@ async fn acquire_session_slot(
         Ok(Ok(permit)) => Some(permit),
         Ok(Err(_)) => None,
         Err(_) => {
-            debug!(
-                %peer,
-                timeout_secs = connect_timeout.as_secs(),
-                "等待上游会话槽位超时，拒绝新会话"
-            );
+            static WARNED: Once = Once::new();
+            let mut first = false;
+            WARNED.call_once(|| first = true);
+            if first {
+                warn!(
+                    %peer,
+                    timeout_secs = connect_timeout.as_secs(),
+                    "等待上游会话槽位超时，拒绝新会话；如频繁出现，请调大 server.max_sessions 并确认服务端 `ulimit -n` 足够大"
+                );
+            } else {
+                debug!(
+                    %peer,
+                    timeout_secs = connect_timeout.as_secs(),
+                    "等待上游会话槽位超时，拒绝新会话"
+                );
+            }
             None
         }
     }

@@ -66,7 +66,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     if let Some(expression) = capture_expression {
         debug!(filter = %expression, "抓包过滤规则已启用");
     }
-    let mut capture = super::capture::Capture::new(capture_filter);
+    let mut capture = super::capture::Capture::new(capture_filter, config.capture.per_packet);
 
     let tun_configuration = build_configuration(config)?;
     let device = tun::create_as_async(&tun_configuration).with_context(|| {
@@ -174,26 +174,43 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                 Ok(packet) => {
                     packets += 1;
                     trace!(len = packet.len(), packets, "TUN -> netstack IP 包");
-                    if let Some(hit) = capture.observe(&packet, forward_cache.as_deref()) {
-                        let message = if capture.filtered() {
-                            "命中抓包规则"
-                        } else {
-                            "发送 IP 包"
-                        };
-                        debug!(
-                            protocol = hit.protocol.as_str(),
-                            source = %hit.source,
-                            source_port = hit.source_port.unwrap_or(0),
-                            destination = %hit.destination,
-                            destination_port = hit.destination_port.unwrap_or(0),
-                            process = hit.process.as_deref().unwrap_or("-"),
-                            pid = hit.pid.unwrap_or(0),
-                            domains = %hit.domains.join(","),
-                            app = hit.app.map(|app| app.as_str()).unwrap_or("-"),
-                            len = packet.len(),
-                            "{}",
-                            message
-                        );
+                    // 抓包过滤本身有一定开销；日志级别未打开时完全跳过。
+                    let capture_log_enabled = tracing::enabled!(tracing::Level::DEBUG)
+                        || tracing::enabled!(tracing::Level::TRACE);
+                    if capture_log_enabled {
+                        if let Some(hit) = capture.observe(&packet, forward_cache.as_deref()) {
+                            let message = if capture.filtered() {
+                                "命中抓包规则"
+                            } else {
+                                "发送 IP 包"
+                            };
+                            // 只在流的进程/域名/应用协议变化时输出 debug；
+                            // 同一连接上的后续数据包降为 trace，避免大流量时
+                            // 逐包写日志拖慢 TUN 处理。
+                            macro_rules! log_hit {
+                                ($level:ident) => {
+                                    $level!(
+                                        protocol = hit.protocol.as_str(),
+                                        source = %hit.source,
+                                        source_port = hit.source_port.unwrap_or(0),
+                                        destination = %hit.destination,
+                                        destination_port = hit.destination_port.unwrap_or(0),
+                                        process = hit.process.as_deref().unwrap_or("-"),
+                                        pid = hit.pid.unwrap_or(0),
+                                        domains = %hit.domains.join(","),
+                                        app = hit.app.map(|app| app.as_str()).unwrap_or("-"),
+                                        len = packet.len(),
+                                        "{}",
+                                        message
+                                    );
+                                };
+                            }
+                            if hit.state_changed || capture.per_packet() {
+                                log_hit!(debug);
+                            } else {
+                                log_hit!(trace);
+                            }
+                        }
                     }
                     if packets == 1 {
                         debug!(len = packet.len(), "收到第一个 TUN IP 包");

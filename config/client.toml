@@ -56,3 +56,6 @@ mode = "client"
 # domain、process、app，以及 and/or/not 与括号；为空时记录所有 TCP/UDP 包。
 # 进程过滤（process）目前仅在 Linux 生效。
 # filter = "tcp and port 443 and (process curl or domain example.com)"
+# 默认只在流的进程/域名/应用协议变化时输出 debug；设为 true 则逐包输出
+# （大流量时会明显增加日志开销）。
+# per_packet = false

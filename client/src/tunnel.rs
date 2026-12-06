@@ -1,14 +1,14 @@
 //! 与 Server 建立隧道连接、完成握手，并在本地流与隧道之间双向转发。
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use loach_common::{
     codec::TunnelCodec,
     crypto::Authenticator,
-    protocol::{Handshake, Message, TargetAddr},
+    protocol::{Handshake, Message, NONCE_LENGTH, PROTOCOL_VERSION, TargetAddr, signing_payload},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -49,24 +49,28 @@ where
 {
     /// 在一条已建立的 stream 上发送握手帧。
     ///
-    /// token 是对目标地址做 HMAC-SHA256 得到的签名，服务端会用相同密钥校验。
+    /// token 是对 `version || timestamp || nonce || target` 做 HMAC-SHA256
+    /// 得到的签名，服务端会用相同密钥校验，并检查时间窗与 nonce 是否重放。
     pub async fn open(
         stream: T,
         target: TargetAddr,
         authenticator: &Authenticator,
     ) -> Result<Self> {
-        let mut signed = BytesMut::new();
-        target
-            .encode(&mut signed)
-            .context("failed to encode target address")?;
+        let timestamp = unix_timestamp()?;
+        let mut nonce = [0u8; NONCE_LENGTH];
+        getrandom::fill(&mut nonce).context("failed to generate handshake nonce")?;
+        let signed = signing_payload(PROTOCOL_VERSION, timestamp, &nonce, &target)
+            .context("failed to build handshake signing payload")?;
         let token = authenticator.sign(&signed);
 
         let mut framed = Framed::new(stream, TunnelCodec::new());
         let handshake = Message::Handshake(Handshake::new(
             target.clone(),
+            timestamp,
+            nonce,
             Bytes::copy_from_slice(&token),
         ));
-        debug!(%target, token_len = token.len(), "发送握手帧");
+        debug!(%target, token_len = token.len(), timestamp, "发送握手帧");
         framed
             .send(handshake)
             .await
@@ -219,6 +223,14 @@ where
     }
 }
 
+/// 当前 Unix 时间（秒）。
+fn unix_timestamp() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .context("system clock is before UNIX_EPOCH")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,9 +255,14 @@ mod tests {
             assert_eq!(handshake.target, expected_target);
 
             let authenticator = Authenticator::new("secret").unwrap();
-            let mut signed = BytesMut::new();
-            handshake.target.encode(&mut signed).unwrap();
+            let signed = handshake.signing_payload().unwrap();
             assert!(authenticator.verify(&signed, &handshake.token));
+
+            let now = unix_timestamp().unwrap();
+            assert!(
+                handshake.timestamp.abs_diff(now) < 5,
+                "handshake timestamp should be fresh"
+            );
         });
 
         let authenticator = Authenticator::new("secret").unwrap();

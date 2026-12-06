@@ -25,6 +25,12 @@ const DEFAULT_MAX_SESSIONS: usize = 1024;
 /// 每条连接都复用了很多 stream，数值过大会放大 fd 与内存占用；达到上限
 /// 后暂停 `accept`，形成背压。
 const DEFAULT_MAX_CONNECTIONS: usize = 64;
+/// 默认握手时间戳允许的时钟偏移（秒，双向生效）。
+const DEFAULT_HANDSHAKE_WINDOW_SECS: u64 = 60;
+/// 默认握手重放缓存最多保留的 nonce 数量。
+const DEFAULT_REPLAY_CACHE_MAX_ENTRIES: usize = 1_048_576;
+/// 允许配置的最大握手时间窗，避免误配置出过长的可重放区间。
+const MAX_HANDSHAKE_WINDOW_SECS: u64 = 3600;
 
 /// 服务端完整配置。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -97,6 +103,18 @@ pub struct ServerSection {
     /// 由 yamux 在协议层强制执行，超出时新 stream 会被重置。
     #[serde(default = "default_max_streams")]
     pub max_streams: usize,
+    /// 握手时间戳允许的时钟偏移（秒，双向生效）。
+    ///
+    /// 客户端与服务端的系统时钟都需要通过 NTP 等方式保持同步；窗口太小
+    /// 会因时钟漂移误拒握手，太大则延长被重放的时间范围。
+    #[serde(default = "default_handshake_window_secs")]
+    pub handshake_window_secs: u64,
+    /// 握手重放缓存最多保留的 nonce 数量。
+    ///
+    /// 缓存满且没有过期条目时，新握手会被拒绝（fail closed），避免内存
+    /// 无界增长。
+    #[serde(default = "default_replay_cache_max_entries")]
+    pub replay_cache_max_entries: usize,
 }
 
 /// 超时配置（秒）。
@@ -159,6 +177,17 @@ impl ServerConfig {
                 self.server.max_streams
             );
         }
+        if self.server.handshake_window_secs == 0
+            || self.server.handshake_window_secs > MAX_HANDSHAKE_WINDOW_SECS
+        {
+            bail!(
+                "server.handshake_window_secs must be in 1..={MAX_HANDSHAKE_WINDOW_SECS}, got {}",
+                self.server.handshake_window_secs
+            );
+        }
+        if self.server.replay_cache_max_entries == 0 {
+            bail!("server.replay_cache_max_entries must be greater than 0");
+        }
         if self.timeout.connect_secs == 0 {
             bail!("timeout.connect_secs must be greater than 0");
         }
@@ -192,6 +221,14 @@ fn default_max_streams() -> usize {
     DEFAULT_MUX_STREAMS
 }
 
+fn default_handshake_window_secs() -> u64 {
+    DEFAULT_HANDSHAKE_WINDOW_SECS
+}
+
+fn default_replay_cache_max_entries() -> usize {
+    DEFAULT_REPLAY_CACHE_MAX_ENTRIES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +254,14 @@ upstream = "1.1.1.1:53"
         assert_eq!(config.server.max_sessions, DEFAULT_MAX_SESSIONS);
         assert_eq!(config.server.max_connections, DEFAULT_MAX_CONNECTIONS);
         assert_eq!(config.server.max_streams, DEFAULT_MUX_STREAMS);
+        assert_eq!(
+            config.server.handshake_window_secs,
+            DEFAULT_HANDSHAKE_WINDOW_SECS
+        );
+        assert_eq!(
+            config.server.replay_cache_max_entries,
+            DEFAULT_REPLAY_CACHE_MAX_ENTRIES
+        );
         assert_eq!(config.timeout.connect_secs, 5);
         assert_eq!(config.timeout.idle_secs, 120);
         assert_eq!(
@@ -293,6 +338,48 @@ upstream = "1.1.1.1:53"
     }
 
     #[test]
+    fn parses_replay_protection_options() {
+        let text = SAMPLE.replace(
+            r#"token = "secret""#,
+            "token = \"secret\"\nhandshake_window_secs = 30\nreplay_cache_max_entries = 4096",
+        );
+        let config = ServerConfig::parse(&text).unwrap();
+        assert_eq!(config.server.handshake_window_secs, 30);
+        assert_eq!(config.server.replay_cache_max_entries, 4096);
+    }
+
+    #[test]
+    fn rejects_invalid_replay_protection_options() {
+        for (field, value, expected) in [
+            (
+                "handshake_window_secs",
+                0u64,
+                "server.handshake_window_secs",
+            ),
+            (
+                "handshake_window_secs",
+                MAX_HANDSHAKE_WINDOW_SECS + 1,
+                "server.handshake_window_secs",
+            ),
+            (
+                "replay_cache_max_entries",
+                0u64,
+                "server.replay_cache_max_entries",
+            ),
+        ] {
+            let text = SAMPLE.replace(
+                r#"token = "secret""#,
+                &format!("token = \"secret\"\n{field} = {value}"),
+            );
+            let error = ServerConfig::parse(&text).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "`{field} = {value}` should be rejected with `{expected}`"
+            );
+        }
+    }
+
+    #[test]
     fn applies_default_timeouts() {
         let config = ServerConfig::parse(
             r#"
@@ -307,6 +394,14 @@ token = "secret"
         assert_eq!(config.timeout.idle_secs, DEFAULT_IDLE_SECS);
         assert_eq!(config.server.max_connections, DEFAULT_MAX_CONNECTIONS);
         assert_eq!(config.server.max_streams, DEFAULT_MUX_STREAMS);
+        assert_eq!(
+            config.server.handshake_window_secs,
+            DEFAULT_HANDSHAKE_WINDOW_SECS
+        );
+        assert_eq!(
+            config.server.replay_cache_max_entries,
+            DEFAULT_REPLAY_CACHE_MAX_ENTRIES
+        );
     }
 
     #[test]

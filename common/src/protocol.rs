@@ -6,8 +6,11 @@
 //! 握手帧布局：
 //!
 //! ```text
-//! | 0x01 | version:u8 | addr_type:u8 | addr | port:u16 | token_len:u8 | token |
+//! | 0x01 | version:u8 | timestamp:u64 | nonce:[u8;16] | addr_type:u8 | addr | port:u16 | token_len:u8 | token |
 //! ```
+//!
+//! `timestamp`、`nonce` 与目标地址一起参与 token 的 HMAC 签名；服务端用
+//! 时间窗与 nonce 重放缓存拒绝过期或重复的握手。
 //!
 //! 数据帧布局：
 //!
@@ -34,17 +37,18 @@ use thiserror::Error;
 ///
 /// 版本 2 起，客户端与服务端之间使用 yamux 多路复用，握手帧运行在单条
 /// 逻辑 stream 内；版本 3 起，服务端在 mux 前言阶段返回自身能力（例如是否
-/// 具备 IPv6 出口），客户端据此决定是否代理 IPv6。旧版本连接会在前言阶段
-/// 被拒绝。
-pub const PROTOCOL_VERSION: u8 = 3;
+/// 具备 IPv6 出口），客户端据此决定是否代理 IPv6；版本 4 起，握手帧携带
+/// 时间戳与 nonce 并纳入 token 签名，服务端据此拒绝过期与重放的握手。
+/// 旧版本连接会在前言阶段被拒绝。
+pub const PROTOCOL_VERSION: u8 = 4;
 
 /// 单帧最大长度（外层长度前缀允许的最大值）。
 pub const MAX_FRAME_LENGTH: usize = 16 * 1024 * 1024;
 
 /// 握手帧的最大长度。
 ///
-/// 正常握手帧最长约 517 字节（消息类型、版本、域名、端口与 token 各占
-/// 少量字节）。服务端读取首帧时使用这个更小的上限：非隧道流量（端口
+/// 正常握手帧最长约 541 字节（消息类型、版本、时间戳、nonce、域名、端口
+/// 与 token 各占少量字节）。服务端读取首帧时使用这个更小的上限：非隧道流量（端口
 /// 扫描、HTTP/TLS 误连）的前 4 个字节往往会被解析成几十亿字节的长度，
 /// 提前拒绝既能给出更明确的日志，也避免按 [`MAX_FRAME_LENGTH`] 预留内存。
 pub const MAX_HANDSHAKE_FRAME_LENGTH: usize = 4 * 1024;
@@ -54,6 +58,18 @@ pub const MAX_TOKEN_LENGTH: usize = u8::MAX as usize;
 
 /// 域名最大长度，受 `domain_len:u8` 限制。
 pub const MAX_DOMAIN_LENGTH: usize = u8::MAX as usize;
+
+/// 握手 nonce 的长度。
+pub const NONCE_LENGTH: usize = 16;
+
+/// 握手随机数。每次握手都必须重新生成，供服务端识别重放。
+pub type Nonce = [u8; NONCE_LENGTH];
+
+/// 握手签名原文的域分离前缀。
+///
+/// 前缀与协议版本绑定：将来即使在同一密钥下增加其他签名用途，也不会与
+/// 握手签名混淆。
+const HANDSHAKE_SIGNING_PREFIX: &[u8] = b"loach-handshake-v4";
 
 const TAG_HANDSHAKE: u8 = 0x01;
 const TAG_DATA: u8 = 0x02;
@@ -293,19 +309,49 @@ impl fmt::Display for TargetAddr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {
     pub version: u8,
+    /// 客户端发送握手时的 Unix 时间（秒），用于服务端判断新鲜度。
+    pub timestamp: u64,
+    /// 每次握手唯一的随机数，用于服务端识别重放。
+    pub nonce: Nonce,
     pub target: TargetAddr,
     pub token: Bytes,
 }
 
 impl Handshake {
     /// 使用当前协议版本构造握手帧。
-    pub fn new(target: TargetAddr, token: impl Into<Bytes>) -> Self {
+    pub fn new(target: TargetAddr, timestamp: u64, nonce: Nonce, token: impl Into<Bytes>) -> Self {
         Self {
             version: PROTOCOL_VERSION,
+            timestamp,
+            nonce,
             target,
             token: token.into(),
         }
     }
+
+    /// 计算本握手帧的签名原文。
+    pub fn signing_payload(&self) -> Result<BytesMut, ProtocolError> {
+        signing_payload(self.version, self.timestamp, &self.nonce, &self.target)
+    }
+}
+
+/// 构造握手签名原文：`prefix || version || timestamp || nonce || target`。
+///
+/// 客户端与服务端都必须通过这个函数生成签名原文，避免两边的字段顺序或
+/// 编码方式发生漂移。
+pub fn signing_payload(
+    version: u8,
+    timestamp: u64,
+    nonce: &Nonce,
+    target: &TargetAddr,
+) -> Result<BytesMut, ProtocolError> {
+    let mut buf = BytesMut::new();
+    buf.put_slice(HANDSHAKE_SIGNING_PREFIX);
+    buf.put_u8(version);
+    buf.put_u64(timestamp);
+    buf.put_slice(nonce);
+    target.encode(&mut buf)?;
+    Ok(buf)
 }
 
 /// 隧道消息。
@@ -329,6 +375,8 @@ impl Message {
                 }
                 dst.put_u8(TAG_HANDSHAKE);
                 dst.put_u8(handshake.version);
+                dst.put_u64(handshake.timestamp);
+                dst.put_slice(&handshake.nonce);
                 handshake.target.encode(dst)?;
                 dst.put_u8(handshake.token.len() as u8);
                 dst.put_slice(&handshake.token);
@@ -353,12 +401,16 @@ impl Message {
                 if version != PROTOCOL_VERSION {
                     return Err(ProtocolError::UnsupportedVersion(version));
                 }
+                let timestamp = take_u64(&mut src)?;
+                let nonce = take_array::<NONCE_LENGTH>(&mut src)?;
                 let target = TargetAddr::decode(&mut src)?;
                 let token_len = take_u8(&mut src)? as usize;
                 let token = take_bytes(&mut src, token_len)?;
                 ensure_fully_consumed(&src)?;
                 Ok(Message::Handshake(Handshake {
                     version,
+                    timestamp,
+                    nonce,
                     target,
                     token,
                 }))
@@ -431,6 +483,13 @@ fn take_u16(src: &mut Bytes) -> Result<u16, ProtocolError> {
     Ok(src.get_u16())
 }
 
+fn take_u64(src: &mut Bytes) -> Result<u64, ProtocolError> {
+    if src.remaining() < 8 {
+        return Err(ProtocolError::Truncated);
+    }
+    Ok(src.get_u64())
+}
+
 fn take_array<const N: usize>(src: &mut Bytes) -> Result<[u8; N], ProtocolError> {
     if src.remaining() < N {
         return Err(ProtocolError::Truncated);
@@ -475,6 +534,15 @@ mod tests {
         let mut buffer = BytesMut::new();
         message.encode(&mut buffer).unwrap();
         assert_eq!(Message::decode(buffer.freeze()).unwrap(), *message);
+    }
+
+    fn test_handshake(target: TargetAddr) -> Handshake {
+        Handshake::new(
+            target,
+            1_700_000_000,
+            [7u8; NONCE_LENGTH],
+            Bytes::from_static(b"token"),
+        )
     }
 
     #[test]
@@ -671,8 +739,76 @@ mod tests {
     #[test]
     fn handshake_roundtrip() {
         let target = "example.com:443".parse().unwrap();
-        let message = Message::Handshake(Handshake::new(target, Bytes::from_static(b"token")));
+        let message = Message::Handshake(test_handshake(target));
         assert_message_roundtrip(&message);
+
+        let Message::Handshake(decoded) = Message::decode({
+            let mut buffer = BytesMut::new();
+            message.encode(&mut buffer).unwrap();
+            buffer.freeze()
+        })
+        .unwrap() else {
+            panic!("expected handshake");
+        };
+        assert_eq!(decoded.timestamp, 1_700_000_000);
+        assert_eq!(decoded.nonce, [7u8; NONCE_LENGTH]);
+    }
+
+    #[test]
+    fn signing_payload_binds_version_timestamp_nonce_and_target() {
+        let target: TargetAddr = "example.com:443".parse().unwrap();
+        let base = signing_payload(
+            PROTOCOL_VERSION,
+            1_700_000_000,
+            &[1u8; NONCE_LENGTH],
+            &target,
+        )
+        .unwrap();
+
+        let same = signing_payload(
+            PROTOCOL_VERSION,
+            1_700_000_000,
+            &[1u8; NONCE_LENGTH],
+            &target,
+        )
+        .unwrap();
+        assert_eq!(base, same);
+
+        for changed in [
+            signing_payload(
+                PROTOCOL_VERSION,
+                1_700_000_001,
+                &[1u8; NONCE_LENGTH],
+                &target,
+            )
+            .unwrap(),
+            signing_payload(
+                PROTOCOL_VERSION,
+                1_700_000_000,
+                &[2u8; NONCE_LENGTH],
+                &target,
+            )
+            .unwrap(),
+            signing_payload(
+                PROTOCOL_VERSION.wrapping_add(1),
+                1_700_000_000,
+                &[1u8; NONCE_LENGTH],
+                &target,
+            )
+            .unwrap(),
+            signing_payload(
+                PROTOCOL_VERSION,
+                1_700_000_000,
+                &[1u8; NONCE_LENGTH],
+                &"example.com:80".parse().unwrap(),
+            )
+            .unwrap(),
+        ] {
+            assert_ne!(base, changed);
+        }
+
+        let handshake = Handshake::new(target, 1_700_000_000, [1u8; NONCE_LENGTH], Bytes::new());
+        assert_eq!(handshake.signing_payload().unwrap(), base);
     }
 
     #[test]
@@ -710,7 +846,7 @@ mod tests {
     #[test]
     fn truncated_frames_are_rejected() {
         let target = "example.com:443".parse().unwrap();
-        let message = Message::Handshake(Handshake::new(target, Bytes::from_static(b"token")));
+        let message = Message::Handshake(test_handshake(target));
         let mut buffer = BytesMut::new();
         message.encode(&mut buffer).unwrap();
         let full = buffer.freeze();
@@ -736,7 +872,41 @@ mod tests {
 
     #[test]
     fn invalid_domain_utf8_is_rejected() {
-        let bytes = Bytes::from_static(&[0x01, PROTOCOL_VERSION, 0x03, 2, 0xFF, 0xFE, 0, 80, 0]);
+        let bytes = Bytes::from_static(&[
+            0x01,
+            PROTOCOL_VERSION,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0, // timestamp
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0, // nonce
+            0x03,
+            2,
+            0xFF,
+            0xFE,
+            0,
+            80,
+            0,
+        ]);
         assert_eq!(
             Message::decode(bytes).unwrap_err(),
             ProtocolError::InvalidDomain
@@ -745,7 +915,42 @@ mod tests {
 
     #[test]
     fn zero_port_on_wire_is_rejected() {
-        let bytes = Bytes::from_static(&[0x01, PROTOCOL_VERSION, 0x01, 127, 0, 0, 1, 0, 0, 0]);
+        let bytes = Bytes::from_static(&[
+            0x01,
+            PROTOCOL_VERSION,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0, // timestamp
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0, // nonce
+            0x01,
+            127,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+        ]);
         assert_eq!(
             Message::decode(bytes).unwrap_err(),
             ProtocolError::InvalidPort(0)
@@ -758,6 +963,8 @@ mod tests {
         let unsupported = PROTOCOL_VERSION.wrapping_add(1);
         let message = Message::Handshake(Handshake {
             version: unsupported,
+            timestamp: 1_700_000_000,
+            nonce: [0u8; NONCE_LENGTH],
             target: "example.com:80".parse().unwrap(),
             token: Bytes::new(),
         });

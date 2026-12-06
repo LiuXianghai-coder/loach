@@ -140,6 +140,8 @@ mod tests {
         let mut codec = TunnelCodec::new();
         let message = Message::Handshake(Handshake::new(
             "example.com:443".parse().unwrap(),
+            1_700_000_000,
+            [3u8; crate::protocol::NONCE_LENGTH],
             Bytes::from_static(b"token"),
         ));
 
@@ -256,6 +258,8 @@ mod tests {
         let mut buffer = BytesMut::new();
         let handshake = Message::Handshake(Handshake {
             version: 0,
+            timestamp: 0,
+            nonce: [0u8; crate::protocol::NONCE_LENGTH],
             target: "example.com:80".parse().unwrap(),
             token: Bytes::new(),
         });

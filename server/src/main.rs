@@ -109,6 +109,10 @@ async fn run(config: ServerConfig) -> Result<()> {
         limiter: Arc::new(Semaphore::new(config.server.max_sessions)),
         max_streams: config.server.max_streams,
         capabilities,
+        replay: Arc::new(session::ReplayGuard::new(
+            Duration::from_secs(config.server.handshake_window_secs),
+            config.server.replay_cache_max_entries,
+        )),
     };
     serve(
         listener,
@@ -147,6 +151,15 @@ struct SessionContext {
     max_streams: usize,
     /// 在 mux 前言中返回给客户端的服务端能力。
     capabilities: MuxCapabilities,
+    /// 所有 stream 共享的握手重放缓存。
+    replay: Arc<session::ReplayGuard>,
+}
+
+impl SessionContext {
+    /// 校验一条会话 stream 的握手。
+    fn authenticate(&self, handshake: &Handshake) -> Result<()> {
+        session::authenticate(handshake, &self.authenticator, &self.replay)
+    }
 }
 
 /// 接受 mux 连接并处理其中的 stream，直到 `shutdown` 完成。
@@ -474,7 +487,8 @@ where
     // ICMP/DNS 不是字节流，单独走一次请求/响应，不进入 TCP 转发路径。
     match &handshake.target {
         TargetAddr::Icmp(target) => {
-            session::authenticate(&handshake, &context.authenticator)
+            context
+                .authenticate(&handshake)
                 .with_context(|| format!("failed to establish session for {peer}"))?;
             let Some(_permit) =
                 acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
@@ -488,7 +502,8 @@ where
                 .with_context(|| format!("icmp session failed for {peer}"));
         }
         TargetAddr::Dns => {
-            session::authenticate(&handshake, &context.authenticator)
+            context
+                .authenticate(&handshake)
                 .with_context(|| format!("failed to establish session for {peer}"))?;
             let Some(_permit) =
                 acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
@@ -502,7 +517,8 @@ where
                 .with_context(|| format!("dns session failed for {peer}"));
         }
         TargetAddr::Udp(target) => {
-            session::authenticate(&handshake, &context.authenticator)
+            context
+                .authenticate(&handshake)
                 .with_context(|| format!("failed to establish session for {peer}"))?;
             let Some(_permit) =
                 acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
@@ -518,7 +534,8 @@ where
         _ => {}
     }
 
-    session::authenticate(&handshake, &context.authenticator)
+    context
+        .authenticate(&handshake)
         .with_context(|| format!("failed to establish session for {peer}"))?;
     let Some(_permit) = acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
     else {
@@ -634,7 +651,7 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use bytes::{Bytes, BytesMut};
+    use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
     use loach_common::{
         mux::{MuxClient, MuxStream},
@@ -647,6 +664,7 @@ mod tests {
     use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     type TestStream = Framed<Compat<MuxStream>, TunnelCodec>;
 
@@ -659,7 +677,26 @@ mod tests {
             limiter: Arc::new(Semaphore::new(max_sessions)),
             max_streams: 8,
             capabilities: MuxCapabilities::none().with_ipv6(),
+            replay: Arc::new(session::ReplayGuard::new(Duration::from_secs(60), 1024)),
         }
+    }
+
+    /// 构造一个时间戳新鲜、nonce 唯一的已签名握手。
+    fn test_handshake(target: TargetAddr, authenticator: &Authenticator) -> Handshake {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut nonce = [0u8; loach_common::protocol::NONCE_LENGTH];
+        nonce[8..].copy_from_slice(&COUNTER.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+        let payload =
+            loach_common::protocol::signing_payload(PROTOCOL_VERSION, timestamp, &nonce, &target)
+                .unwrap();
+        let token = authenticator.sign(&payload);
+        Handshake::new(target, timestamp, nonce, Bytes::copy_from_slice(&token))
     }
 
     async fn mux_client(server_addr: SocketAddr) -> MuxClient {
@@ -678,14 +715,8 @@ mod tests {
             TunnelCodec::new(),
         );
 
-        let mut signed = BytesMut::new();
-        target.encode(&mut signed).unwrap();
-        let token = authenticator.sign(&signed);
         framed
-            .send(Message::Handshake(Handshake::new(
-                target,
-                Bytes::copy_from_slice(&token),
-            )))
+            .send(Message::Handshake(test_handshake(target, authenticator)))
             .await
             .unwrap();
         framed
@@ -856,13 +887,10 @@ mod tests {
 
         let target: TargetAddr = "example.com:443".parse().unwrap();
         let authenticator = Authenticator::new("secret").unwrap();
-        let mut signed = BytesMut::new();
-        target.encode(&mut signed).unwrap();
-        let token = authenticator.sign(&signed);
         client
-            .send(Message::Handshake(Handshake::new(
+            .send(Message::Handshake(test_handshake(
                 target.clone(),
-                Bytes::copy_from_slice(&token),
+                &authenticator,
             )))
             .await
             .unwrap();

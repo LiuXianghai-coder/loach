@@ -542,6 +542,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "futures-util",
+ "getrandom 0.4.3",
  "loach-common",
  "netstack-smoltcp",
  "serde",

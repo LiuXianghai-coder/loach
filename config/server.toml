@@ -15,6 +15,12 @@ max_sessions = 1024
 max_connections = 64
 # 每条隧道连接允许的最大逻辑 stream 数，范围 1-256。
 max_streams = 256
+# 握手时间戳允许的时钟偏移（秒，双向生效）。两端都需要通过 NTP 等方式
+# 保持时钟同步；窗口太小会因时钟漂移误拒握手，太大则延长可重放的时间范围。
+handshake_window_secs = 60
+# 握手重放缓存最多保留的 nonce 数量。缓存满且没有过期条目时，新握手会被
+# 拒绝（fail closed），避免内存无界增长。
+replay_cache_max_entries = 1048576
 
 [timeout]
 # 等待握手以及连接目标主机的超时时间（秒）

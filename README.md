@@ -65,7 +65,7 @@ loach/
 
 # 整体工作流程
 1. 流量捕获（Client）：本机浏览器发起 HTTP 请求 -> 被 TUN 网卡或 iptables 拦截 -> Client 提取出真实目标地址（例如 93.184.216.34:80）。
-2. 隧道封装（Client -> Server）：Client 与 Server 建立少量长连接，每条代理会话在连接上打开一条 yamux stream，先发送一个握手头帧（包含校验 Token、目标 IP 和端口），随后源源不断地转发应用层 TCP 载荷。
+2. 隧道封装（Client -> Server）：Client 与 Server 建立少量长连接，每条代理会话在连接上打开一条 yamux stream，先发送一个握手头帧（包含目标 IP、端口、时间戳、随机 nonce，以及覆盖这些字段的 HMAC 签名 Token），随后源源不断地转发应用层 TCP 载荷。
 3. 代为请求（Server -> Target）：Server 校验 Token 并解析出目标地址 93.184.216.34:80，使用 TcpStream::connect 向真实目标服务器建立连接。
 4. 双向透传（Full-Duplex Relay）：连接建立后，Server 调用 tokio::io::copy_bidirectional，将 Client 的请求发给目标服务器，同时将目标服务器的 HTTP 响应原路写回隧道，最终返回给本机浏览器
 
@@ -151,9 +151,14 @@ max_sessions = 1024
 - `timeout.idle_secs` 是**整条会话**的空闲时间：任一方向有数据都会重置计时器。
   纯下载或纯上传时，另一方向可能长时间没有应用层数据，但会话依然活跃，不会被
   `idle_secs` 中断。
-- 协议版本已升级为 3：服务端在 mux 前言阶段返回自身能力（目前为是否具备
-  IPv6 出口），客户端据此决定是否代理 IPv6。旧版客户端与服务端不能互通，
-  升级时请同时更新两端。
+- 协议版本已升级为 4。版本 3 起服务端在 mux 前言阶段返回自身能力（目前为
+  是否具备 IPv6 出口）；版本 4 起握手帧携带时间戳与 128 位随机 nonce，并纳入
+  HMAC 签名，服务端拒绝超出 `handshake_window_secs` 时钟窗口或 nonce 重复的
+  握手，防止抓包重放。两端时钟需通过 NTP 等方式保持同步；旧版客户端与服务端
+  不能互通，升级时请同时更新两端。
+- 服务端 `handshake_window_secs`（默认 60 秒）是允许的双向时钟偏移，
+  `replay_cache_max_entries`（默认 1048576）限制重放缓存大小；缓存满且没有
+  过期条目时会拒绝新握手（fail closed），避免内存无界增长。
 
 # UDP 代理
 TUN 上的 UDP 数据报（QUIC、游戏、普通 DNS 等）按「源地址、源端口、目标地址、
@@ -421,7 +426,7 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 
 # 当前进度
 - [x] Cargo workspace 与 `common` / `client` / `server` 基础结构
-- [x] 隧道协议帧、帧编解码与握手鉴权（HMAC-SHA256）
+- [x] 隧道协议帧、帧编解码与握手鉴权（HMAC-SHA256，含时间戳/nonce 防重放）
 - [x] 客户端 / 服务端配置解析与校验
 - [x] 服务端握手校验、连接目标主机与双向数据转发
 - [x] 客户端握手连接与本地流双向转发
@@ -441,4 +446,4 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [ ] macOS 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
 - [ ] TLS 传输加密（yamux 之上的单连接 TLS）
-- [ ] 握手 token 加入时间戳 / nonce 防重放
+- [x] 握手 token 加入时间戳 / nonce 防重放

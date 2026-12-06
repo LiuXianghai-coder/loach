@@ -255,7 +255,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                                 };
                             }
                             if hit.state_changed || capture.per_packet() {
-                                log_hit!(debug);
+                                log_hit!(info);
                             } else {
                                 log_hit!(trace);
                             }

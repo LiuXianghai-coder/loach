@@ -138,7 +138,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
             "直连域名已在本地解析"
         );
     }
-    let _routes = install_routes(config, &device_name, &server_ips, &direct_addrs);
+    let installed = install_routes(config, &device_name, &server_ips, &direct_addrs);
+    let direct_resolver = Arc::new(super::dns::DirectResolver::new(installed.dns_upstreams));
+    let direct_routes = installed.direct;
+    let _routes = installed.guard;
     let cache = load_dns_cache(config, &direct_domains);
     if let Some(cache) = &cache {
         if let Some(path) = cache.path() {
@@ -200,6 +203,8 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     let filter_aaaa = effective_filter_aaaa(config, server_ipv6);
     let direct_domains = Arc::new(direct_domains);
     let forward_direct = Arc::clone(&direct_domains);
+    let forward_resolver = Arc::clone(&direct_resolver);
+    let forward_routes = direct_routes.clone();
     let forward_cache = cache.clone();
     let forward_pool = Arc::clone(&pool);
     let forward_tun_tx = tun_tx.clone();
@@ -273,15 +278,22 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                             let pool = Arc::clone(&forward_pool);
                             let tun_tx = forward_tun_tx.clone();
                             let direct = Arc::clone(&forward_direct);
+                            let resolver = Arc::clone(&forward_resolver);
+                            let routes = forward_routes.clone();
                             let cache = forward_cache.clone();
                             tokio::spawn(async move {
+                                let direct_access = super::dns::DirectAccess {
+                                    domains: &direct,
+                                    resolver: &resolver,
+                                    routes: &routes,
+                                };
                                 if let Err(error) = super::dns::forward(
                                     query,
                                     &pool,
                                     &tun_tx,
                                     tun_mtu,
                                     filter_aaaa,
-                                    &direct,
+                                    direct_access,
                                     cache.as_deref(),
                                 )
                                 .await

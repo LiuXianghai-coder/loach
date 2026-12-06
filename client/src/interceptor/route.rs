@@ -14,6 +14,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::config::ClientConfig;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use tracing::error;
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -54,6 +56,19 @@ pub(super) struct RouteGuard {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub(super) struct RouteGuard;
 
+/// 路由安装结果。
+pub(super) struct InstalledRoutes {
+    /// 保持本次安装的路由生命周期；Drop 时删除。
+    pub(super) guard: RouteGuard,
+    /// 运行期为 DNS 解析出的直连域名地址动态添加绕过路由。
+    pub(super) direct: DirectRoutes,
+    /// 可在物理网卡上直接使用的上游 DNS（地址 + 网卡名）。
+    ///
+    /// 必须在安装 TUN 路由之前采集；为空表示无法直接查询，调用方会
+    /// 回退到经服务端解析。
+    pub(super) dns_upstreams: Vec<(IpAddr, String)>,
+}
+
 #[cfg(target_os = "linux")]
 struct RouteEntry {
     prefix: String,
@@ -91,7 +106,7 @@ pub(super) fn install(
     device_name: &str,
     server_addrs: &[IpAddr],
     direct_addrs: &[IpAddr],
-) -> RouteGuard {
+) -> InstalledRoutes {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if config.route.cidrs.iter().any(|cidr| cidr == "::/0") {
         warn!(
@@ -128,7 +143,294 @@ pub(super) fn install(
         }
         let _ = server_addrs;
         let _ = direct_addrs;
-        RouteGuard
+        InstalledRoutes {
+            guard: RouteGuard,
+            direct: DirectRoutes,
+            dns_upstreams: Vec::new(),
+        }
+    }
+}
+
+/// 运行期直连路由：为查询时解析出的域名地址添加绕过 TUN 的主机路由。
+///
+/// 启动时只能解析配置域名本身，`*.example.com` 的任意子域名地址无法预知；
+/// 客户端在 DNS 查询时拿到结果后，通过这里为地址动态添加 `/32` 或 `/128`
+/// 路由，使后续 TCP/UDP/ICMP 流量直接从物理网卡发出。
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(super) struct DirectRoutes {
+    inner: Arc<Mutex<RuntimeRoutes>>,
+}
+
+#[cfg(target_os = "linux")]
+struct RuntimeRoutes {
+    physical_v4: Option<CurrentRoute>,
+    physical_v6: Option<CurrentRoute>,
+    /// `route.cidrs`：只有会被送进 TUN 的地址才需要绕过路由。
+    covered: Vec<String>,
+    server_addrs: Vec<IpAddr>,
+    /// 启动时已添加过绕过路由的地址，避免重复添加与重复删除。
+    direct_addrs: Vec<IpAddr>,
+    added: Vec<RouteEntry>,
+    runner: Box<dyn HostRouteRunner>,
+}
+
+#[cfg(target_os = "linux")]
+impl DirectRoutes {
+    fn new(
+        physical_v4: Option<CurrentRoute>,
+        physical_v6: Option<CurrentRoute>,
+        covered: Vec<String>,
+        server_addrs: &[IpAddr],
+        direct_addrs: &[IpAddr],
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeRoutes {
+                physical_v4,
+                physical_v6,
+                covered,
+                server_addrs: server_addrs.to_vec(),
+                direct_addrs: direct_addrs.to_vec(),
+                added: Vec::new(),
+                runner: Box::new(SystemHostRouteRunner),
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_runner(
+        physical_v4: Option<CurrentRoute>,
+        covered: Vec<String>,
+        direct_addrs: &[IpAddr],
+        runner: Box<dyn HostRouteRunner>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeRoutes {
+                physical_v4,
+                physical_v6: None,
+                covered,
+                server_addrs: Vec::new(),
+                direct_addrs: direct_addrs.to_vec(),
+                added: Vec::new(),
+                runner,
+            })),
+        }
+    }
+
+    /// 为直连域名解析出的地址添加绕过 TUN 的主机路由。
+    ///
+    /// 返回 `true` 表示该地址已具备绕过路由（新增或已存在）。
+    pub(super) fn add_host(&self, addr: IpAddr) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        if state.server_addrs.contains(&addr) || state.direct_addrs.contains(&addr) {
+            return false;
+        }
+        if !is_covered_by(&state.covered, addr) {
+            // 该地址本来就不会进入 TUN，无需添加路由。
+            return false;
+        }
+        let physical = match addr {
+            IpAddr::V4(_) => state.physical_v4.clone(),
+            IpAddr::V6(_) => state.physical_v6.clone(),
+        };
+        let Some(physical) = physical else {
+            debug!(%addr, "没有可用的物理路由，无法为直连域名地址添加绕过路由");
+            return false;
+        };
+        let prefix = host_prefix(addr);
+        if state.added.iter().any(|entry| entry.prefix == prefix) {
+            return true;
+        }
+        match state.runner.add(&prefix, &physical) {
+            Ok(()) => {
+                info!(%addr, "已为直连域名地址添加绕过 TUN 的路由");
+                state.added.push(RouteEntry {
+                    prefix,
+                    family: Family::of_ip(addr),
+                });
+                true
+            }
+            Err(error) => {
+                warn!(%addr, %error, "无法为直连域名地址添加绕过路由");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RuntimeRoutes {
+    fn drop(&mut self) {
+        for entry in self.added.iter().rev() {
+            match self.runner.remove(&entry.prefix, entry.family) {
+                Ok(()) => debug!(route = %entry.prefix, "已删除直连域名路由"),
+                Err(error) => warn!(
+                    route = %entry.prefix,
+                    %error,
+                    "删除直连域名路由失败"
+                ),
+            }
+        }
+    }
+}
+
+/// 添加/删除主机路由的抽象，便于在单元测试中注入假实现。
+#[cfg(target_os = "linux")]
+trait HostRouteRunner: Send {
+    fn add(&mut self, prefix: &str, physical: &CurrentRoute) -> Result<()>;
+    fn remove(&mut self, prefix: &str, family: Family) -> Result<()>;
+}
+
+#[cfg(target_os = "linux")]
+struct SystemHostRouteRunner;
+
+#[cfg(target_os = "linux")]
+impl HostRouteRunner for SystemHostRouteRunner {
+    fn add(&mut self, prefix: &str, physical: &CurrentRoute) -> Result<()> {
+        let family = Family::of_cidr(prefix);
+        let args = route_args(
+            "replace",
+            prefix,
+            physical.gateway,
+            physical.device.as_deref(),
+        );
+        let output = SystemRouteRunner.run(family, &args)?;
+        if !output.success {
+            bail!(
+                "`{}` failed: {}",
+                describe_command(family, &args),
+                output.stderr
+            );
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, prefix: &str, family: Family) -> Result<()> {
+        let args = vec!["route".to_owned(), "del".to_owned(), prefix.to_owned()];
+        let output = SystemRouteRunner.run(family, &args)?;
+        if !output.success {
+            bail!(
+                "`{}` failed: {}",
+                describe_command(family, &args),
+                output.stderr
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Windows 下的运行期直连路由。
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub(super) struct DirectRoutes {
+    inner: Arc<Mutex<RuntimeRoutes>>,
+}
+
+#[cfg(target_os = "windows")]
+struct RuntimeRoutes {
+    physical_v4: Option<WindowsNextHop>,
+    physical_v6: Option<WindowsNextHop>,
+    covered: Vec<String>,
+    server_addrs: Vec<IpAddr>,
+    direct_addrs: Vec<IpAddr>,
+    added: Vec<WindowsRoute>,
+}
+
+#[cfg(target_os = "windows")]
+impl DirectRoutes {
+    fn new(
+        physical_v4: Option<WindowsNextHop>,
+        physical_v6: Option<WindowsNextHop>,
+        covered: Vec<String>,
+        server_addrs: &[IpAddr],
+        direct_addrs: &[IpAddr],
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RuntimeRoutes {
+                physical_v4,
+                physical_v6,
+                covered,
+                server_addrs: server_addrs.to_vec(),
+                direct_addrs: direct_addrs.to_vec(),
+                added: Vec::new(),
+            })),
+        }
+    }
+
+    /// 为直连域名解析出的地址添加绕过 TUN 的主机路由。
+    pub(super) fn add_host(&self, addr: IpAddr) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        if state.server_addrs.contains(&addr) || state.direct_addrs.contains(&addr) {
+            return false;
+        }
+        if !is_covered_by(&state.covered, addr) {
+            return false;
+        }
+        let physical = match addr {
+            IpAddr::V4(_) => state.physical_v4,
+            IpAddr::V6(_) => state.physical_v6,
+        };
+        let Some(physical) = physical else {
+            debug!(%addr, "没有可用的物理路由，无法为直连域名地址添加绕过路由");
+            return false;
+        };
+        let prefix = host_prefix(addr);
+        if state.added.iter().any(|route| route.prefix == prefix) {
+            return true;
+        }
+        let route = WindowsRoute {
+            family: Family::of_ip(addr),
+            prefix,
+            interface_index: physical.interface_index,
+            next_hop: physical.next_hop,
+        };
+        match windows_route_exists(&route) {
+            Ok(true) => {
+                debug!(%addr, "直连域名地址的绕过路由已存在");
+                return true;
+            }
+            Ok(false) => {}
+            Err(error) => debug!(%addr, %error, "无法查询现有路由，直接添加"),
+        }
+        match windows_add_route(&route) {
+            Ok(()) => {
+                info!(%addr, "已为直连域名地址添加绕过 TUN 的路由");
+                state.added.push(route);
+                true
+            }
+            Err(error) => {
+                warn!(%addr, %error, "无法为直连域名地址添加绕过路由");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RuntimeRoutes {
+    fn drop(&mut self) {
+        for route in self.added.iter().rev() {
+            match windows_remove_route(route) {
+                Ok(()) => debug!(route = %route.prefix, "已删除直连域名路由"),
+                Err(error) => warn!(route = %route.prefix, %error, "删除直连域名路由失败"),
+            }
+        }
+    }
+}
+
+/// 无法自动维护路由的平台：运行期直连路由不可用。
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[derive(Clone, Copy, Default)]
+pub(super) struct DirectRoutes;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl DirectRoutes {
+    pub(super) fn add_host(&self, _addr: IpAddr) -> bool {
+        false
     }
 }
 
@@ -215,13 +517,30 @@ fn install_linux(
     device_name: &str,
     server_addrs: &[IpAddr],
     direct_addrs: &[IpAddr],
-) -> RouteGuard {
+) -> InstalledRoutes {
     let mut guard = RouteGuard::new(device_name.to_owned());
     let ipv6_ready = configure_ipv6(config, device_name) || primary_tun_is_ipv6(config);
 
+    // 必须在添加任何 TUN 路由之前采集：之后 `ip route get` 会看到指向
+    // TUN 的路由，拿不到物理网卡与下一跳。
+    let physical_v4 = physical_route(Family::V4, server_addrs);
+    let physical_v6 = physical_route(Family::V6, server_addrs);
+    let dns_upstreams = physical_dns_upstreams();
+    let direct = DirectRoutes::new(
+        physical_v4,
+        physical_v6,
+        config.route.cidrs.clone(),
+        server_addrs,
+        direct_addrs,
+    );
+
     if config.route.cidrs.is_empty() {
         debug!("route.cidrs 为空，跳过自动路由");
-        return guard;
+        return InstalledRoutes {
+            guard,
+            direct,
+            dns_upstreams,
+        };
     }
 
     // 上次异常退出可能留下本次要安装的路由；先清掉带本程序协议号的残留，
@@ -265,7 +584,11 @@ fn install_linux(
                         %error,
                         "无法添加服务端排除路由，跳过自动路由以避免流量回环"
                     );
-                    return guard;
+                    return InstalledRoutes {
+                        guard,
+                        direct,
+                        dns_upstreams,
+                    };
                 }
             }
             Err(error) => {
@@ -274,7 +597,11 @@ fn install_linux(
                     %error,
                     "无法查询服务端当前路由，跳过自动路由以避免流量回环"
                 );
-                return guard;
+                return InstalledRoutes {
+                    guard,
+                    direct,
+                    dns_upstreams,
+                };
             }
         }
     }
@@ -322,7 +649,75 @@ fn install_linux(
         count = guard.entries.len(),
         "已安装 TUN 路由"
     );
-    guard
+    InstalledRoutes {
+        guard,
+        direct,
+        dns_upstreams,
+    }
+}
+
+/// 找出某个地址族使用的物理默认路由。
+///
+/// 依次尝试服务端地址、系统 DNS 服务器与一个公共探测地址；优先返回带网关
+/// 的路由，这样为运行期解析出的直连地址添加主机路由时能沿用正确的下一跳。
+#[cfg(target_os = "linux")]
+fn physical_route(family: Family, server_addrs: &[IpAddr]) -> Option<CurrentRoute> {
+    let dns_servers = loach_common::dns::system_nameservers();
+    let probe = match family {
+        Family::V4 => IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        Family::V6 => "2606:4700:4700::1111".parse::<IpAddr>().ok()?,
+    };
+
+    let mut fallback = None;
+    for addr in server_addrs
+        .iter()
+        .chain(dns_servers.iter())
+        .copied()
+        .chain(std::iter::once(probe))
+    {
+        if Family::of_ip(addr) != family {
+            continue;
+        }
+        let Ok(route) = current_route(addr) else {
+            continue;
+        };
+        if route.is_local() || route.device.as_deref().is_none_or(|device| device == "lo") {
+            continue;
+        }
+        if route.gateway.is_some() {
+            return Some(route);
+        }
+        fallback.get_or_insert(route);
+    }
+    fallback
+}
+
+/// 采集可以在物理网卡上直接查询的上游 DNS。
+///
+/// 必须在安装 TUN 路由之前调用：`dns.mode = "server"` 之后 DNS 服务器
+/// 已被路由进 TUN，`ip route get` 只会返回 TUN 网卡。跳过本机、链路本地
+/// 和建议地址，它们无法通过物理网卡直接访问。
+#[cfg(target_os = "linux")]
+fn physical_dns_upstreams() -> Vec<(IpAddr, String)> {
+    let mut upstreams = Vec::new();
+    for addr in loach_common::dns::system_nameservers() {
+        if addr.is_loopback() || addr.is_unspecified() || is_link_local(addr) {
+            continue;
+        }
+        if upstreams.iter().any(|(server, _)| *server == addr) {
+            continue;
+        }
+        match current_route(addr) {
+            Ok(route) if !route.is_local() => {
+                if let Some(device) = route.device.filter(|device| device != "lo") {
+                    upstreams.push((addr, device));
+                }
+            }
+            Ok(_) => debug!(%addr, "跳过本机 DNS 服务器，无法通过物理网卡直接查询"),
+            Err(error) => debug!(%addr, %error, "无法查询 DNS 服务器路由，跳过"),
+        }
+    }
+    upstreams
 }
 
 #[cfg(target_os = "linux")]
@@ -701,6 +1096,7 @@ impl Drop for RouteGuard {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Debug)]
 struct CurrentRoute {
     gateway: Option<IpAddr>,
     device: Option<String>,
@@ -1091,6 +1487,39 @@ fn windows_loopback_index() -> Option<u32> {
     output.trim().parse::<u32>().ok()
 }
 
+/// 找出某个地址族的物理下一跳，用于运行期添加直连域名路由。
+///
+/// 必须在安装 TUN 路由之前调用。依次尝试服务端地址、系统 DNS 服务器与
+/// 一个公共探测地址，跳过本机回环接口。
+#[cfg(target_os = "windows")]
+fn windows_physical_next_hop(
+    family: Family,
+    server_addrs: &[IpAddr],
+    dns_servers: &[IpAddr],
+    loopback_index: Option<u32>,
+) -> Option<WindowsNextHop> {
+    let probe = match family {
+        Family::V4 => IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+        Family::V6 => "2606:4700:4700::1111".parse::<IpAddr>().ok()?,
+    };
+    for addr in server_addrs
+        .iter()
+        .chain(dns_servers.iter())
+        .copied()
+        .chain(std::iter::once(probe))
+    {
+        if Family::of_ip(addr) != family {
+            continue;
+        }
+        match windows_find_route(addr) {
+            Ok(next) if loopback_index != Some(next.interface_index) => return Some(next),
+            Ok(_) => continue,
+            Err(error) => debug!(%addr, %error, "无法查询物理下一跳"),
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 fn route_vars(route: &WindowsRoute) -> Vec<(&'static str, String)> {
     vec![
@@ -1249,13 +1678,33 @@ fn install_windows(
     device_name: &str,
     server_addrs: &[IpAddr],
     direct_addrs: &[IpAddr],
-) -> RouteGuard {
+) -> InstalledRoutes {
     let mut guard = RouteGuard::new();
     let ipv6_ready = configure_ipv6(config, device_name) || primary_tun_is_ipv6(config);
+    let loopback_index = windows_loopback_index();
+    let dns_servers = windows_dns_servers();
+
+    // 必须在添加 TUN 路由之前采集物理下一跳，之后 Find-NetRoute 只会
+    // 返回指向 TUN 的路由。
+    let physical_v4 =
+        windows_physical_next_hop(Family::V4, server_addrs, &dns_servers, loopback_index);
+    let physical_v6 =
+        windows_physical_next_hop(Family::V6, server_addrs, &dns_servers, loopback_index);
+    let direct = DirectRoutes::new(
+        physical_v4,
+        physical_v6,
+        config.route.cidrs.clone(),
+        server_addrs,
+        direct_addrs,
+    );
 
     if config.route.cidrs.is_empty() {
         debug!("route.cidrs 为空，跳过自动路由");
-        return guard;
+        return InstalledRoutes {
+            guard,
+            direct,
+            dns_upstreams: Vec::new(),
+        };
     }
 
     let tun_index = match windows_adapter_index(device_name) {
@@ -1266,12 +1715,13 @@ fn install_windows(
                 %error,
                 "无法找到 TUN 网卡，跳过自动路由（请确认以管理员身份运行）"
             );
-            return guard;
+            return InstalledRoutes {
+                guard,
+                direct,
+                dns_upstreams: Vec::new(),
+            };
         }
     };
-
-    let loopback_index = windows_loopback_index();
-    let dns_servers = windows_dns_servers();
 
     // 上次异常退出可能留下本次要安装的路由；按「接口 + 前缀」清理，
     // 只动 TUN 网卡上的路由，不影响物理网卡的配置。
@@ -1349,7 +1799,11 @@ fn install_windows(
                     %error,
                     "无法查询服务端当前路由，跳过自动路由以避免流量回环"
                 );
-                return guard;
+                return InstalledRoutes {
+                    guard,
+                    direct,
+                    dns_upstreams: Vec::new(),
+                };
             }
         }
     }
@@ -1424,7 +1878,11 @@ fn install_windows(
         count = guard.routes.len(),
         "已安装 TUN 路由"
     );
-    guard
+    InstalledRoutes {
+        guard,
+        direct,
+        dns_upstreams: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1866,5 +2324,115 @@ mod tests {
 
         assert!(error.to_string().contains("Operation not permitted"));
         assert!(guard.entries.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FakeHostRunner {
+        calls: Arc<Mutex<Vec<String>>>,
+        fail: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl HostRouteRunner for FakeHostRunner {
+        fn add(&mut self, prefix: &str, physical: &CurrentRoute) -> Result<()> {
+            self.calls.lock().unwrap().push(format!(
+                "add {prefix} {:?} {:?}",
+                physical.gateway, physical.device
+            ));
+            if self.fail { bail!("boom") } else { Ok(()) }
+        }
+
+        fn remove(&mut self, prefix: &str, family: Family) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("del {prefix} {family:?}"));
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn physical_route() -> CurrentRoute {
+        CurrentRoute {
+            gateway: Some("192.168.1.1".parse().unwrap()),
+            device: Some("wlp2s0".to_owned()),
+            local: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn adds_and_removes_runtime_direct_routes() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let direct = DirectRoutes::with_runner(
+            Some(physical_route()),
+            vec!["0.0.0.0/0".to_owned()],
+            &[],
+            Box::new(FakeHostRunner {
+                calls: Arc::clone(&calls),
+                fail: false,
+            }),
+        );
+
+        let addr = "47.92.40.27".parse().unwrap();
+        assert!(direct.add_host(addr));
+        // 重复添加不会产生第二条路由。
+        assert!(direct.add_host(addr));
+        drop(direct);
+
+        assert_eq!(
+            calls.lock().unwrap().clone(),
+            vec![
+                "add 47.92.40.27/32 Some(192.168.1.1) Some(\"wlp2s0\")".to_owned(),
+                "del 47.92.40.27/32 V4".to_owned(),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn skips_runtime_direct_routes_when_not_needed() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let direct = DirectRoutes::with_runner(
+            Some(physical_route()),
+            vec!["10.0.0.0/8".to_owned()],
+            &["1.2.3.4".parse().unwrap()],
+            Box::new(FakeHostRunner {
+                calls: Arc::clone(&calls),
+                fail: false,
+            }),
+        );
+
+        // 不在代理网段内，本来就不会进入 TUN。
+        assert!(!direct.add_host("192.168.1.5".parse().unwrap()));
+        // 启动时已经添加过绕过路由。
+        assert!(!direct.add_host("1.2.3.4".parse().unwrap()));
+        drop(direct);
+
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reports_runtime_direct_route_failure() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let direct = DirectRoutes::with_runner(
+            Some(physical_route()),
+            vec!["0.0.0.0/0".to_owned()],
+            &[],
+            Box::new(FakeHostRunner {
+                calls: Arc::clone(&calls),
+                fail: true,
+            }),
+        );
+
+        assert!(!direct.add_host("1.2.3.4".parse().unwrap()));
+        drop(direct);
+
+        // 添加失败的路由不会在退出时尝试删除。
+        assert_eq!(
+            calls.lock().unwrap().clone(),
+            vec!["add 1.2.3.4/32 Some(192.168.1.1) Some(\"wlp2s0\")".to_owned()]
+        );
     }
 }

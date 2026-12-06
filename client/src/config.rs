@@ -187,8 +187,9 @@ pub struct RouteConfig {
     /// 不经过代理的域名。
     ///
     /// 客户端在安装 TUN 路由前用系统解析器解析这些域名，并为解析出的地址
-    /// 添加指向物理网卡的主机路由；`dns.mode = "server"` 时还会直接用这些
-    /// 地址回应针对它们的 A/AAAA 查询。子域名同样会被排除。
+    /// 添加指向物理网卡的主机路由。`dns.mode = "server"` 时，子域名会在
+    /// DNS 查询时通过物理网卡直接向本地 DNS 解析，并为结果添加直连路由。
+    /// 子域名同样会被排除。
     #[serde(default)]
     pub exclude_domains: Vec<String>,
 }

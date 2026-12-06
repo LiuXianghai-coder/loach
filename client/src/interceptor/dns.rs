@@ -17,6 +17,7 @@ use tokio::{sync::mpsc::UnboundedSender, time::timeout};
 use tracing::{debug, warn};
 
 use super::packet::ones_complement_sum;
+use super::route::DirectRoutes;
 use crate::mux::MuxPool;
 
 use super::dns_cache::DnsCache;
@@ -25,6 +26,8 @@ use super::dns_cache::DnsCache;
 const DNS_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// 启动时解析直连域名的超时时间。
 const DOMAIN_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 查询时直接向单个上游 DNS 解析直连域名的超时时间。
+const DIRECT_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
 const DNS_PORT: u16 = 53;
 const DNS_HEADER_LEN: usize = 12;
 const UDP_HEADER_LEN: usize = 8;
@@ -39,13 +42,22 @@ const DNS_CLASS_IN: u16 = 1;
 /// 直连域名应答的 TTL（秒）。
 const DIRECT_TTL: u32 = 60;
 
-/// 启动时在本地解析出的直连域名及其地址。
+/// 配置中的直连域名，以及启动时在本地解析出的地址。
 ///
 /// 客户端在安装 TUN 路由前用系统解析器解析这些域名，因此拿到的始终是
-/// 物理网络视角的地址。`dns.mode = "server"` 时，针对这些域名的 A/AAAA
-/// 查询直接由这里返回，避免应用拿到服务端解析出的、无法直连的地址。
+/// 物理网络视角的地址。`dns.mode = "server"` 时：
+///
+/// - 查询名与配置域名完全相同时，直接使用启动时的解析结果应答；
+/// - 查询名是配置域名的子域名时，地址无法在启动时预知，改为在查询时
+///   通过物理网卡直接向本地 DNS 查询（见 [`DirectResolver`]），并为结果
+///   安装绕过 TUN 的主机路由。
+///
+/// 早期实现把子域名也用配置域名的地址应答，导致 `*.example.com` 的子域名
+/// 拿到父域名的地址（既错误，也无法直连）。
 #[derive(Debug, Clone, Default)]
 pub struct DirectDomains {
+    /// 规范化后的配置域名，即使启动解析失败也保留，用于匹配查询。
+    domains: Vec<String>,
     entries: Vec<DirectDomainEntry>,
 }
 
@@ -74,7 +86,7 @@ impl DirectDomains {
                         }
                     }
                     if addresses.is_empty() {
-                        warn!(%domain, "直连域名没有解析出任何地址，将继续走代理");
+                        warn!(%domain, "直连域名没有解析出任何地址，将在查询时再解析");
                         continue;
                     }
                     debug!(%domain, ?addresses, "直连域名已在本地解析");
@@ -84,12 +96,15 @@ impl DirectDomains {
                     });
                 }
                 Ok(Err(error)) => {
-                    warn!(%domain, %error, "直连域名本地解析失败，将继续走代理")
+                    warn!(%domain, %error, "直连域名本地解析失败，将在查询时再解析")
                 }
-                Err(_) => warn!(%domain, "直连域名本地解析超时，将继续走代理"),
+                Err(_) => warn!(%domain, "直连域名本地解析超时，将在查询时再解析"),
             }
         }
-        Self { entries }
+        Self {
+            domains: domains.to_vec(),
+            entries,
+        }
     }
 
     /// 汇总所有直连地址（去重），用于安装绕过 TUN 的主机路由。
@@ -105,23 +120,29 @@ impl DirectDomains {
         addresses
     }
 
-    /// 返回与问题域名匹配的地址；优先使用最长（最具体）的域名规则。
-    fn addresses_for(&self, name: &str) -> Option<&[IpAddr]> {
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
+    /// 返回启动时已解析出的地址，仅当查询名与配置域名完全一致时。
+    ///
+    /// 子域名的地址无法在启动时预知，不能复用父域名的地址。
+    fn startup_addresses_for(&self, name: &str) -> Option<&[IpAddr]> {
+        let name = normalize_name(name);
         self.entries
             .iter()
-            .filter(|entry| domain_matches(&name, &entry.domain))
-            .max_by_key(|entry| entry.domain.len())
+            .find(|entry| entry.domain == name)
             .map(|entry| entry.addresses.as_slice())
     }
 
     /// 判断域名是否属于某个直连域名（含子域名）。
     pub fn matches(&self, name: &str) -> bool {
-        let name = name.trim_end_matches('.').to_ascii_lowercase();
-        self.entries
+        let name = normalize_name(name);
+        self.domains
             .iter()
-            .any(|entry| domain_matches(&name, &entry.domain))
+            .any(|domain| domain_matches(&name, domain))
     }
+}
+
+/// DNS 名称规范化：小写并去掉末尾的点。
+fn normalize_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// 判断 `name` 是否等于 `domain` 或是其子域名。
@@ -131,6 +152,145 @@ fn domain_matches(name: &str, domain: &str) -> bool {
     }
     name.strip_suffix(domain)
         .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// 单个上游 DNS 及其物理网卡。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectUpstream {
+    server: IpAddr,
+    device: String,
+}
+
+/// 直连域名的查询时解析器。
+///
+/// `dns.mode = "server"` 时，发往 DNS 服务器的流量已被路由到 TUN，客户端
+/// 自身的 `getaddrinfo` 也会被自己拦截，无法得到客户端视角的地址。这里
+/// 把应用的原始 DNS 报文通过绑定到物理网卡（Linux `SO_BINDTODEVICE`）的
+/// UDP 套接字直接发给上游 DNS，绕过 TUN，从而拿到物理网络视角的结果。
+///
+/// 非 Linux 平台暂时无法绑定物理网卡，`query` 直接返回 `None`，调用方会
+/// 回退到经服务端解析并为结果安装直连路由。
+#[derive(Debug, Clone, Default)]
+pub struct DirectResolver {
+    upstreams: Vec<DirectUpstream>,
+}
+
+impl DirectResolver {
+    /// `upstreams` 为「DNS 服务器地址 + 物理网卡名」，必须在安装 TUN
+    /// 路由之前采集。
+    pub fn new(upstreams: Vec<(IpAddr, String)>) -> Self {
+        let mut list: Vec<DirectUpstream> = Vec::new();
+        for (server, device) in upstreams {
+            if server.is_loopback() || server.is_unspecified() || device.trim().is_empty() {
+                continue;
+            }
+            if !list.iter().any(|upstream| upstream.server == server) {
+                list.push(DirectUpstream { server, device });
+            }
+        }
+        Self { upstreams: list }
+    }
+
+    /// 通过物理网卡直接向上游 DNS 发送查询，返回原始 DNS 响应。
+    ///
+    /// 优先使用应用原本查询的 DNS 服务器，失败后依次尝试其他上游。
+    pub async fn query(&self, payload: &[u8], preferred: IpAddr) -> Option<Vec<u8>> {
+        if payload.len() < DNS_HEADER_LEN {
+            return None;
+        }
+        let id = u16::from_be_bytes([payload[0], payload[1]]);
+        let mut ordered: Vec<&DirectUpstream> = self
+            .upstreams
+            .iter()
+            .filter(|upstream| upstream.server == preferred)
+            .collect();
+        ordered.extend(
+            self.upstreams
+                .iter()
+                .filter(|upstream| upstream.server != preferred),
+        );
+
+        for upstream in ordered {
+            let Some(response) = query_direct_upstream(upstream, payload).await else {
+                continue;
+            };
+            // 只接受与查询 ID 一致、且确实是响应的报文，避免把陈旧的
+            // 数据报交给应用。
+            if response.len() >= DNS_HEADER_LEN
+                && u16::from_be_bytes([response[0], response[1]]) == id
+                && response[2] & 0x80 != 0
+            {
+                return Some(response);
+            }
+        }
+        None
+    }
+}
+
+/// 直接查询单个上游 DNS；不支持或失败时返回 `None`。
+#[cfg(target_os = "linux")]
+async fn query_direct_upstream(upstream: &DirectUpstream, payload: &[u8]) -> Option<Vec<u8>> {
+    let socket = match direct_udp_socket(upstream) {
+        Ok(socket) => socket,
+        Err(error) => {
+            debug!(
+                server = %upstream.server,
+                device = %upstream.device,
+                %error,
+                "无法创建直连 DNS 套接字（可能需要 root/CAP_NET_RAW）"
+            );
+            return None;
+        }
+    };
+    let Ok(socket) = tokio::net::UdpSocket::from_std(socket) else {
+        return None;
+    };
+    if let Err(error) = socket.send(payload).await {
+        debug!(server = %upstream.server, %error, "直连域名 DNS 查询发送失败");
+        return None;
+    }
+
+    let mut buffer = vec![0u8; 4096];
+    match timeout(DIRECT_QUERY_TIMEOUT, socket.recv(&mut buffer)).await {
+        Ok(Ok(length)) => {
+            buffer.truncate(length);
+            Some(buffer)
+        }
+        Ok(Err(error)) => {
+            debug!(server = %upstream.server, %error, "直连域名 DNS 查询失败");
+            None
+        }
+        Err(_) => {
+            debug!(server = %upstream.server, "直连域名 DNS 查询超时");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn query_direct_upstream(_upstream: &DirectUpstream, _payload: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// 创建绑定到指定物理网卡的 UDP 套接字。
+///
+/// 必须设置 `SO_BINDTODEVICE`：DNS 服务器自身已被安装指向 TUN 的路由，
+/// 不绑定物理网卡时查询会再次进入 TUN，形成回环。
+#[cfg(target_os = "linux")]
+fn direct_udp_socket(upstream: &DirectUpstream) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let domain = if upstream.server.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.bind_device(Some(upstream.device.as_bytes()))?;
+    socket.set_nonblocking(true)?;
+    let socket: std::net::UdpSocket = socket.into();
+    socket.connect((upstream.server, DNS_PORT))?;
+    Ok(socket)
 }
 
 /// 从 TUN 收到的 IP 包中解析出的 DNS 查询（UDP:53）。
@@ -465,6 +625,16 @@ fn udp_checksum_v6(source: Ipv6Addr, destination: Ipv6Addr, udp: &[u8]) -> u16 {
     }
 }
 
+/// 直连域名查询所需的上下文。
+pub struct DirectAccess<'a> {
+    /// 配置的直连域名及启动时解析出的地址。
+    pub domains: &'a DirectDomains,
+    /// 通过物理网卡直接查询上游 DNS 的解析器。
+    pub resolver: &'a DirectResolver,
+    /// 为查询结果动态添加绕过路由。
+    pub routes: &'a DirectRoutes,
+}
+
 /// 拦截一个 DNS 查询：打开 mux stream、转发查询并把响应写回 TUN。
 pub async fn forward(
     query: DnsQuery,
@@ -472,11 +642,12 @@ pub async fn forward(
     tun_tx: &UnboundedSender<Vec<u8>>,
     mtu: usize,
     filter_aaaa: bool,
-    direct_domains: &DirectDomains,
+    direct_access: DirectAccess<'_>,
     cache: Option<&DnsCache>,
 ) -> Result<()> {
     let question = loach_common::dns::question_name(&query.payload)
         .unwrap_or_else(|| "<invalid dns query>".to_owned());
+    let direct = direct_access.domains.matches(&question);
     if filter_aaaa {
         if let Some(packet) = filtered_aaaa_packet(&query) {
             if packet.len() <= mtu {
@@ -500,10 +671,49 @@ pub async fn forward(
         }
     }
 
-    // 直连域名：用启动时本地解析出的地址直接应答，避免把查询交给服务端后
-    // 拿到无法直连的地址。只处理 A/AAAA 查询，其他类型仍按原逻辑转发。
-    if let Some(addresses) = direct_domains.addresses_for(&question) {
-        if let Some(response) = address_response(&query, addresses, DIRECT_TTL) {
+    // 直连域名：避免把查询交给服务端后拿到无法直连的地址。
+    // - 与配置完全同名的域名使用启动时的本地解析结果；
+    // - 子域名的地址无法预知，改为查询时通过物理网卡直接向本地 DNS 解析，
+    //   并为结果添加绕过 TUN 的主机路由。
+    if direct {
+        if let Some(addresses) = direct_access.domains.startup_addresses_for(&question) {
+            if let Some(response) = address_response(&query, addresses, DIRECT_TTL) {
+                match build_response(&query, &response) {
+                    Some(packet) if packet.len() <= mtu => {
+                        tun_tx
+                            .send(packet)
+                            .context("failed to queue dns response")?;
+                        debug!(
+                            server = %query.destination,
+                            %question,
+                            ?addresses,
+                            "直连域名：已用启动时的本地解析地址回应 DNS 查询"
+                        );
+                        return Ok(());
+                    }
+                    Some(packet) => debug!(
+                        server = %query.destination,
+                        %question,
+                        len = packet.len(),
+                        mtu,
+                        "直连域名的 DNS 应答超过 TUN MTU，改为请求服务端"
+                    ),
+                    None => debug!(
+                        server = %query.destination,
+                        %question,
+                        "直连域名的 DNS 应答无效，改为请求服务端"
+                    ),
+                }
+            }
+        }
+
+        if let Some(response) = direct_access
+            .resolver
+            .query(&query.payload, query.destination)
+            .await
+        {
+            let addresses = loach_common::dns::answer_addresses(&response);
+            let added = add_direct_routes(direct_access.routes, &addresses).await;
             match build_response(&query, &response) {
                 Some(packet) if packet.len() <= mtu => {
                     tun_tx
@@ -513,7 +723,8 @@ pub async fn forward(
                         server = %query.destination,
                         %question,
                         ?addresses,
-                        "直连域名：已用本地解析地址回应 DNS 查询"
+                        routes = added,
+                        "直连域名：已通过物理网卡直接解析并添加直连路由"
                     );
                     return Ok(());
                 }
@@ -522,52 +733,63 @@ pub async fn forward(
                     %question,
                     len = packet.len(),
                     mtu,
-                    "直连域名的 DNS 应答超过 TUN MTU，改为请求服务端"
+                    "直连域名的本地 DNS 应答超过 TUN MTU，改为请求服务端"
                 ),
                 None => debug!(
                     server = %query.destination,
                     %question,
-                    "直连域名的 DNS 应答无效，改为请求服务端"
+                    "直连域名的本地 DNS 应答无效，改为请求服务端"
                 ),
             }
+        } else {
+            debug!(
+                server = %query.destination,
+                %question,
+                "直连域名无法在本地直接解析，改为请求服务端"
+            );
         }
     }
 
     // 缓存命中：直接用服务端上一次解析出的地址应答，省去一次隧道往返。
-    // 只处理 A/AAAA、QCLASS=IN 的单问题查询；其他类型仍原样转发。
-    if let Some(cache) = cache {
-        if let Some((question_type, question_class)) = question_type_and_class(&query.payload) {
-            if question_class == DNS_CLASS_IN && matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA)
-            {
-                if let Some(cached) = cache.lookup(&question, question_type) {
-                    if let Some(response) = address_response(&query, &cached.addresses, cached.ttl)
-                    {
-                        match build_response(&query, &response) {
-                            Some(packet) if packet.len() <= mtu => {
-                                tun_tx
-                                    .send(packet)
-                                    .context("failed to queue dns response")?;
-                                debug!(
+    // 直连域名不查缓存：缓存是服务端视角的结果，且命中时不会安装
+    // 绕过 TUN 的主机路由，会把流量带回代理。
+    if !direct {
+        if let Some(cache) = cache {
+            if let Some((question_type, question_class)) = question_type_and_class(&query.payload) {
+                if question_class == DNS_CLASS_IN
+                    && matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA)
+                {
+                    if let Some(cached) = cache.lookup(&question, question_type) {
+                        if let Some(response) =
+                            address_response(&query, &cached.addresses, cached.ttl)
+                        {
+                            match build_response(&query, &response) {
+                                Some(packet) if packet.len() <= mtu => {
+                                    tun_tx
+                                        .send(packet)
+                                        .context("failed to queue dns response")?;
+                                    debug!(
+                                        server = %query.destination,
+                                        %question,
+                                        addresses = ?cached.addresses,
+                                        ttl = cached.ttl,
+                                        "DNS 缓存命中，已直接应答"
+                                    );
+                                    return Ok(());
+                                }
+                                Some(packet) => debug!(
                                     server = %query.destination,
                                     %question,
-                                    addresses = ?cached.addresses,
-                                    ttl = cached.ttl,
-                                    "DNS 缓存命中，已直接应答"
-                                );
-                                return Ok(());
+                                    len = packet.len(),
+                                    mtu,
+                                    "缓存的 DNS 应答超过 TUN MTU，改为请求服务端"
+                                ),
+                                None => debug!(
+                                    server = %query.destination,
+                                    %question,
+                                    "缓存的 DNS 应答无效，改为请求服务端"
+                                ),
                             }
-                            Some(packet) => debug!(
-                                server = %query.destination,
-                                %question,
-                                len = packet.len(),
-                                mtu,
-                                "缓存的 DNS 应答超过 TUN MTU，改为请求服务端"
-                            ),
-                            None => debug!(
-                                server = %query.destination,
-                                %question,
-                                "缓存的 DNS 应答无效，改为请求服务端"
-                            ),
                         }
                     }
                 }
@@ -595,19 +817,29 @@ pub async fn forward(
     match timeout(DNS_REPLY_TIMEOUT, framed.next()).await {
         Ok(Some(Ok(Message::Data(response)))) => {
             let answers = loach_common::dns::answer_addresses(&response);
+            // 直连域名：即使用服务端视角的地址兜底，也要为结果安装绕过
+            // TUN 的主机路由，避免应用拿到的地址继续经过代理。
+            let routes = if direct {
+                add_direct_routes(direct_access.routes, &answers).await
+            } else {
+                0
+            };
             // 只缓存 NOERROR 的 A/AAAA 查询结果；其他响应（如 NXDOMAIN）
-            // 仍每次回源，避免把临时故障固化在本地。
-            if let Some(cache) = cache {
-                if response_rcode(&response) == Some(0) {
-                    if let Some((question_type, question_class)) =
-                        question_type_and_class(&query.payload)
-                    {
-                        if question_class == DNS_CLASS_IN
-                            && matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA)
+            // 仍每次回源，避免把临时故障固化在本地。直连域名不缓存：
+            // 缓存命中时不会安装直连路由。
+            if !direct {
+                if let Some(cache) = cache {
+                    if response_rcode(&response) == Some(0) {
+                        if let Some((question_type, question_class)) =
+                            question_type_and_class(&query.payload)
                         {
-                            let records = loach_common::dns::answer_records(&response);
-                            if !records.is_empty() {
-                                cache.store(&question, question_type, &records);
+                            if question_class == DNS_CLASS_IN
+                                && matches!(question_type, DNS_TYPE_A | DNS_TYPE_AAAA)
+                            {
+                                let records = loach_common::dns::answer_records(&response);
+                                if !records.is_empty() {
+                                    cache.store(&question, question_type, &records);
+                                }
                             }
                         }
                     }
@@ -622,6 +854,7 @@ pub async fn forward(
                         server = %query.destination,
                         %question,
                         ?answers,
+                        routes,
                         "已向 TUN 写入 DNS 响应"
                     );
                 }
@@ -655,6 +888,26 @@ pub async fn forward(
     }
 
     Ok(())
+}
+
+/// 为 DNS 应答中的地址添加绕过 TUN 的主机路由，返回新增的路由数量。
+///
+/// 添加路由需要执行 `ip`/PowerShell 命令，放到阻塞线程池，避免拖慢
+/// 异步运行时。
+async fn add_direct_routes(routes: &DirectRoutes, addresses: &[IpAddr]) -> usize {
+    let routes = routes.clone();
+    let addresses = addresses.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut added = 0;
+        for addr in addresses {
+            if routes.add_host(addr) {
+                added += 1;
+            }
+        }
+        added
+    })
+    .await
+    .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -832,6 +1085,7 @@ mod tests {
     #[test]
     fn matches_direct_domains_including_subdomains() {
         let direct = DirectDomains {
+            domains: vec!["example.com".to_owned(), "sub.example.com".to_owned()],
             entries: vec![
                 DirectDomainEntry {
                     domain: "example.com".to_owned(),
@@ -844,22 +1098,32 @@ mod tests {
             ],
         };
 
+        // 只有与配置完全同名的查询才使用启动时的解析结果；子域名必须
+        // 在查询时重新解析，不能复用父域名的地址。
         assert_eq!(
-            direct.addresses_for("example.com"),
+            direct.startup_addresses_for("example.com"),
             Some(&["1.2.3.4".parse().unwrap()][..])
         );
         assert_eq!(
-            direct.addresses_for("WWW.Example.COM."),
-            Some(&["1.2.3.4".parse().unwrap()][..])
+            direct.startup_addresses_for("WWW.Example.COM."),
+            None,
+            "子域名不能复用父域名的地址"
         );
-        // 更具体的规则优先。
         assert_eq!(
-            direct.addresses_for("a.sub.example.com"),
+            direct.startup_addresses_for("sub.example.com"),
             Some(&["5.6.7.8".parse().unwrap()][..])
         );
-        assert!(direct.addresses_for("badexample.com").is_none());
-        assert!(direct.addresses_for("example.com.evil.com").is_none());
-        assert!(direct.addresses_for("com").is_none());
+        assert_eq!(
+            direct.startup_addresses_for("a.sub.example.com"),
+            None,
+            "子域名不能复用父域名的地址"
+        );
+        assert!(direct.matches("example.com"));
+        assert!(direct.matches("WWW.Example.COM."));
+        assert!(direct.matches("a.sub.example.com"));
+        assert!(!direct.matches("badexample.com"));
+        assert!(!direct.matches("example.com.evil.com"));
+        assert!(!direct.matches("com"));
 
         let mut addresses = direct.addresses();
         addresses.sort();
@@ -869,6 +1133,39 @@ mod tests {
                 "1.2.3.4".parse::<IpAddr>().unwrap(),
                 "5.6.7.8".parse::<IpAddr>().unwrap(),
             ]
+        );
+    }
+
+    #[test]
+    fn matches_configured_domains_even_without_startup_addresses() {
+        // 启动解析失败时仍要能识别直连域名，查询时再尝试本地解析。
+        let direct = DirectDomains {
+            domains: vec!["corp.internal".to_owned()],
+            entries: Vec::new(),
+        };
+
+        assert!(direct.matches("corp.internal"));
+        assert!(direct.matches("api.corp.internal"));
+        assert!(direct.startup_addresses_for("corp.internal").is_none());
+        assert!(direct.addresses().is_empty());
+    }
+
+    #[test]
+    fn filters_unusable_direct_upstreams() {
+        let resolver = DirectResolver::new(vec![
+            ("192.168.1.1".parse().unwrap(), "wlp2s0".to_owned()),
+            ("192.168.1.1".parse().unwrap(), "wlp2s0".to_owned()),
+            ("127.0.0.53".parse().unwrap(), "lo".to_owned()),
+            ("8.8.8.8".parse().unwrap(), "   ".to_owned()),
+            ("0.0.0.0".parse().unwrap(), "wlp2s0".to_owned()),
+        ]);
+
+        assert_eq!(
+            resolver.upstreams,
+            vec![DirectUpstream {
+                server: "192.168.1.1".parse().unwrap(),
+                device: "wlp2s0".to_owned(),
+            }]
         );
     }
 

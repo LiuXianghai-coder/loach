@@ -182,13 +182,21 @@ exclude_domains = ["corp.internal", "*.example.com"]
 
 - 域名匹配包含子域名：`example.com` 同时匹配 `www.example.com`；
   `*.example.com` 与 `example.com` 等价；域名不区分大小写，也忽略末尾的点。
-- 地址只在客户端启动时解析一次。若域名在运行期间切换到新地址（例如 CDN 轮换），
-  新地址仍会经过代理；需要刷新时重启客户端即可。
-- `dns.mode = "server"` 时，客户端还会拦截针对这些域名的 A/AAAA 查询，直接
-  用启动时本地解析出的地址应答，避免应用拿到服务端视角的地址后被代理。
-  `filter_aaaa = true` 仍然优先于该行为。
-- `dns.mode = "client"` 时应用使用本地 DNS 的实时解析结果。如果结果与启动时
-  解析出的地址不同，该地址仍会经过代理（因为路由只能按地址匹配）。
+- 启动时只能预知配置域名本身的地址。`dns.mode = "server"` 时，客户端会拦截
+  针对直连域名的 DNS 查询：与配置完全同名的查询直接用启动时的本地解析结果
+  应答；子域名则在查询时把原始 DNS 报文通过物理网卡（Linux `SO_BINDTODEVICE`）
+  直接发给本地 DNS 解析器，并立即为解析出的地址添加绕过 TUN 的主机路由。
+  因此 `ping swasnext.console.aliyun.com` 这类子域名也能从物理网卡直连，
+  不会到达 `loach-server`。本地直连解析不可用或失败时，会改为经服务端解析，
+  但同样会为结果添加直连路由。`filter_aaaa = true` 仍然优先于该行为。
+- 运行期添加的直连路由以 `proto 66` 标记，退出时删除；异常退出留下的路由
+  会在下次启动时按协议号清理。
+- `dns.mode = "client"` 时 DNS 查询绕过 TUN，客户端看不到应用的实时解析结果，
+  因此只有启动时解析出的地址会被排除；`*.example.com` 的子域名若解析到其他
+  地址，仍会经过代理。需要按子域名动态直连时请使用 `dns.mode = "server"`，
+  或把地址写入 `route.exclude`。
+- 若域名在运行期间切换到新地址（例如 CDN 轮换），`dns.mode = "server"` 下新
+  解析结果会自动添加直连路由；`dns.mode = "client"` 下需要重启客户端。
 - 自动路由目前仅支持 Linux 与 Windows；macOS 需要手动为这些地址添加绕过 TUN
   的路由。
 

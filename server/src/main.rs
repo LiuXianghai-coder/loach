@@ -540,7 +540,7 @@ where
         upstream_local = %upstream_local,
         "目标主机连接已建立"
     );
-    info!(%peer, target = %handshake.target, "会话已建立");
+    debug!(%peer, target = %handshake.target, "会话已建立");
 
     debug!(%peer, target = %handshake.target, "开始双向转发");
     let started = std::time::Instant::now();

@@ -45,6 +45,8 @@ pub struct Capture {
     processes: ProcessResolver,
     filtered: bool,
     per_packet: bool,
+    /// 上一次清理过期流的时间。
+    last_prune: Instant,
 }
 
 impl Capture {
@@ -59,7 +61,20 @@ impl Capture {
             flows: HashMap::new(),
             processes: ProcessResolver::default(),
             per_packet,
+            last_prune: Instant::now(),
         }
+    }
+
+    /// 定期删除过期的流。
+    ///
+    /// 过期条目只在同一五元组再次出现时才会被替换；短连接大量出现时，
+    /// 如果不主动清理，`flows` 会随运行时间无限增长。
+    fn prune_expired_flows(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_prune) < FLOW_TTL {
+            return;
+        }
+        self.last_prune = now;
+        self.flows.retain(|_, state| state.expires_at > now);
     }
 
     /// 是否配置了过滤规则。
@@ -75,6 +90,7 @@ impl Capture {
     /// 解析一个 IP 包；未配置过滤时返回所有 TCP/UDP 包，配置后只返回命中的包。
     pub fn observe(&mut self, packet: &[u8], cache: Option<&DnsCache>) -> Option<CapturedPacket> {
         let parsed = parse_packet(packet)?;
+        self.prune_expired_flows(Instant::now());
         if self.filter.is_none() && !matches!(parsed.protocol, Protocol::Tcp | Protocol::Udp) {
             return None;
         }
@@ -1726,6 +1742,41 @@ mod tests {
             }
             _ => panic!("host should resolve to addresses"),
         }
+    }
+
+    #[test]
+    fn prunes_expired_flows() {
+        let mut capture = Capture::new(None, false);
+        let now = Instant::now();
+        let key = FlowKey {
+            protocol: Protocol::Tcp,
+            source: "10.0.0.1".parse().unwrap(),
+            source_port: 12345,
+            destination: "1.1.1.1".parse().unwrap(),
+            destination_port: 443,
+        };
+        capture.flows.insert(
+            key,
+            FlowState {
+                app: None,
+                domains: Vec::new(),
+                process: None,
+                process_checked: false,
+                log_signature: None,
+                expires_at: now - Duration::from_secs(1),
+            },
+        );
+        let live_key = FlowKey {
+            source_port: 12346,
+            ..key
+        };
+        capture.flows.insert(live_key, FlowState::new(now));
+
+        // 距上次清理超过 FLOW_TTL 时才会真正执行。
+        capture.last_prune = now - FLOW_TTL;
+        capture.prune_expired_flows(now);
+        assert!(!capture.flows.contains_key(&key), "过期流应被清理");
+        assert!(capture.flows.contains_key(&live_key), "未过期流应保留");
     }
 
     #[tokio::test]

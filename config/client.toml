@@ -34,7 +34,8 @@ cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
 exclude = ["127.0.0.0/8"]
 # 不经过代理的域名：启动时在本地解析，解析出的地址会添加绕过 TUN 的主机路由，
 # 直接从物理网卡访问；dns.mode = "server" 时，子域名还会在查询时通过物理网卡
-# 直接向本地 DNS 解析，并为结果添加直连路由。
+# 直接向本地 DNS 解析，并为结果添加直连路由。启动解析结果最多复用 5 分钟，
+# 之后与子域名一样在查询时重新解析，避免地址漂移后仍然使用旧地址。
 # 子域名自动包含在内（"example.com" 同时匹配 "www.example.com"），可写 "*.example.com"。
 # exclude_domains = ["example.com", "*.corp.internal"]
 
@@ -45,7 +46,8 @@ exclude = ["127.0.0.0/8"]
 mode = "client"
 # 仅 mode = "server" 时生效：对 AAAA 查询直接返回空应答（NOERROR/无记录），
 # 让双栈应用回退到 IPv4。启用 IPv6（配置 tun.ipv6_address）后通常不需要开启。
-# 服务端没有 IPv6 出口时，客户端会自动启用该行为。
+# 服务端没有 IPv6 出口，或客户端未启用 IPv6 代理（缺少 tun.ipv6_address 或
+# route.cidrs 中的 IPv6 网段）时，客户端会自动启用该行为，避免 IPv6 流量绕过代理。
 # filter_aaaa = true
 # 仅 mode = "server" 时生效：缓存服务端解析出的 A/AAAA 结果。
 # 缓存遵守 DNS 应答中的 TTL，命中时客户端直接应答，不再经过隧道。
@@ -56,11 +58,12 @@ mode = "client"
 # cache_file = "/path/to/loach-dns.toml"
 
 [capture]
-# tcpdump 风格抓包过滤，只影响 debug 级别的逐包日志，不改变代理行为。
+# tcpdump 风格抓包过滤，只影响日志，不改变代理行为。
 # 支持 tcp/udp/icmp、ip/ip6、host（IP 或主机名）、net、port/portrange、
-# domain、process、app，以及 and/or/not 与括号；为空时记录所有 TCP/UDP 包。
-# 进程过滤（process）目前仅在 Linux 生效。
+# domain、process、app，以及 and/or/not 与括号。
+# 配置 filter 后，流的进程/域名/应用协议首次发现或变化时输出 info 日志；
+# 同一连接的后续命中包为 trace。未配置 filter 时只在 debug/trace 下解析，
+# 默认 info 级别没有额外开销。进程过滤（process）目前仅在 Linux 生效。
 # filter = "tcp and port 443 and (process curl or domain example.com)"
-# 默认只在流的进程/域名/应用协议变化时输出 debug；设为 true 则逐包输出
-# （大流量时会明显增加日志开销）。
+# 设为 true 时每条命中包都输出 info（大流量时会明显增加日志开销）。
 # per_packet = false

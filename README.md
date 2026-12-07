@@ -148,6 +148,9 @@ max_sessions = 1024
   上限的 stream 会被 yamux 重置。
 - 隧道连接启用了 TCP keepalive（空闲 60 秒后每 20 秒探测一次）。连接断开时
   其上的 stream 会同时失败，客户端会从连接池移除该连接，后续会话自动重连。
+- `timeout.idle_secs` 是**整条会话**的空闲时间：任一方向有数据都会重置计时器。
+  纯下载或纯上传时，另一方向可能长时间没有应用层数据，但会话依然活跃，不会被
+  `idle_secs` 中断。
 - 协议版本已升级为 3：服务端在 mux 前言阶段返回自身能力（目前为是否具备
   IPv6 出口），客户端据此决定是否代理 IPv6。旧版客户端与服务端不能互通，
   升级时请同时更新两端。
@@ -183,9 +186,10 @@ exclude_domains = ["corp.internal", "*.example.com"]
 - 域名匹配包含子域名：`example.com` 同时匹配 `www.example.com`；
   `*.example.com` 与 `example.com` 等价；域名不区分大小写，也忽略末尾的点。
 - 启动时只能预知配置域名本身的地址。`dns.mode = "server"` 时，客户端会拦截
-  针对直连域名的 DNS 查询：与配置完全同名的查询直接用启动时的本地解析结果
-  应答；子域名则在查询时把原始 DNS 报文通过物理网卡（Linux `SO_BINDTODEVICE`）
-  直接发给本地 DNS 解析器，并立即为解析出的地址添加绕过 TUN 的主机路由。
+  针对直连域名的 DNS 查询：与配置完全同名的查询在启动后 5 分钟内使用启动时的
+  本地解析结果应答，超过 5 分钟后与子域名一样在查询时重新解析；子域名在查询时
+  把原始 DNS 报文通过物理网卡（Linux `SO_BINDTODEVICE`）直接发给本地 DNS
+  解析器，并立即为解析出的地址添加绕过 TUN 的主机路由。
   因此 `ping swasnext.console.aliyun.com` 这类子域名也能从物理网卡直连，
   不会到达 `loach-server`。本地直连解析不可用或失败时，会改为经服务端解析，
   但同样会为结果添加直连路由。`filter_aaaa = true` 仍然优先于该行为。
@@ -243,9 +247,12 @@ filter_aaaa = true
 该选项仅在 `mode = "server"` 时生效，且只过滤 QTYPE=AAAA 的查询。服务端没有
 IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」）。
 
-> 注意：DNS over TCP（大响应回退）仍按普通 TCP 连接代理到原 DNS 服务器；其他
-> UDP 流量按通用 UDP 代理处理。服务端解析模式下，客户端自身连接服务端使用启动
-> 时缓存的地址，不再重新解析 DNS。
+> 注意：`dns.mode = "server"` 会把系统 DNS 服务器的地址整体路由进 TUN，因此
+> 发往该地址的 TCP:53（大响应回退）与 DoT:853 也会被当作普通 TCP 连接代理到
+> 服务端。若 DNS 服务器是客户端内网的私网地址，服务端通常无法访问，这类连接
+> 会失败；需要 TCP DNS/DoT 时请改用 `dns.mode = "client"`。其他 UDP 流量按
+> 通用 UDP 代理处理。服务端解析模式下，客户端自身连接服务端使用启动时缓存的
+> 地址，不再重新解析 DNS。
 
 ## DNS 结果缓存
 `dns.mode = "server"` 时默认会把服务端解析出的 A/AAAA 结果缓存在本地：命中时
@@ -278,6 +285,11 @@ IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」�
   地址与路由**，无需手动删除 `tun.ipv6_address` 或 `route.cidrs` 中的 IPv6
   网段。`dns.mode = "client"` 时客户端拦截不到 DNS，无法过滤 AAAA，此时只会
   跳过 IPv6 TUN，IPv6 流量将直接走物理网络。
+- 客户端没有配置可用的 `tun.ipv6_address`（或地址配置失败），或 `route.cidrs`
+  中没有 IPv6 网段时，即使服务端支持 IPv6，`dns.mode = "server"` 也会自动过滤
+  AAAA 查询，避免应用改用不经过 TUN 的物理 IPv6 连接；`dns.mode = "client"`
+  无法过滤，会输出警告，此时应用的 IPv6 流量会绕过代理。需要完整代理 IPv6 时
+  请同时配置 `tun.ipv6_address` 和 IPv6 网段。
 - 能力探测在安装 TUN 路由之前用物理网络完成。若探测失败（服务端不可达或版本
   过旧），客户端按「服务端支持 IPv6」处理并输出警告。
 - 服务端地址、`route.exclude` 与 `route.exclude_domains` 中的 IPv6 地址都会
@@ -286,9 +298,10 @@ IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」�
 如果 `route.cidrs` 包含 IPv6 网段但没有配置可用的 `tun.ipv6_address`，客户端会
 跳过 IPv6 TUN 路由并输出 debug 日志，避免把 IPv6 流量送进没有地址的 TUN。
 
-服务端具备 IPv6 出口时不需要 `filter_aaaa`；如果仍希望应用只使用 IPv4，可以
-保留该选项（仅在 `dns.mode = "server"` 时生效）。服务端没有 IPv6 出口时，
-客户端会自动启用 AAAA 过滤。
+服务端具备 IPv6 出口且客户端启用了 IPv6 代理（可用的 `tun.ipv6_address` +
+`route.cidrs` 中的 IPv6 网段）时不需要 `filter_aaaa`；如果仍希望应用只使用
+IPv4，可以保留该选项（仅在 `dns.mode = "server"` 时生效）。服务端没有 IPv6
+出口，或客户端没有启用 IPv6 代理时，客户端会自动启用 AAAA 过滤。
 
 # ICMP（ping）支持
 客户端会拦截发往 TUN 的 ICMP Echo Request，通过隧道交给服务端，由服务端向真实目标发送 ICMP 请求并回传结果，因此 `ping` 反映的是「经代理链路」的真实可达性与 RTT。
@@ -302,8 +315,8 @@ IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」�
   对应 IPv6 网段加入 `route.cidrs`。
 
 # 抓包调试
-`debug` 级别会逐包输出 TUN 拦截到的 TCP/UDP 四元组。机器上后台进程较多时，
-可以用 `[capture] filter` 按 tcpdump 风格表达式筛选，只记录关心的流量：
+机器上后台进程较多时，可以用 `[capture] filter` 按 tcpdump 风格表达式筛选，
+只记录关心的流量：
 
 ```toml
 [capture]
@@ -323,12 +336,15 @@ filter = "tcp and port 443 and process curl and domain example.com"
 | `process <name>` | 进程名（仅 Linux） |
 | `app dns\|tls\|http\|quic\|ssh` | 应用层协议 |
 
-`and`、`or`、`not` 与括号可以自由组合。命中的包在 `debug` 级别输出协议、
-源/目的地址与端口、进程（PID）、域名与应用层协议。
+`and`、`or`、`not` 与括号可以自由组合。命中的包会输出协议、源/目的地址与
+端口、进程（PID）、域名与应用层协议。
 
-- 默认只在流的进程/域名/应用层协议首次发现或发生变化时输出 `debug`，同一
-  连接上的后续命中包降为 `trace`，避免下载大文件时逐包写日志拖慢 TUN 处理。
-  需要 tcpdump 式逐包输出时设置 `per_packet = true`。
+- 配置了 `capture.filter` 时：流的进程/域名/应用层协议首次发现或发生变化时
+  输出一条 `info` 日志（默认级别即可看到）；同一连接上的后续命中包降为
+  `trace`，避免下载大文件时逐包写日志拖慢 TUN 处理。`per_packet = true` 时
+  每条命中包都输出 `info`。
+- 没有配置 `filter` 时，抓包解析只在 `debug`/`trace` 级别进行；默认 `info`
+  级别几乎不增加每包开销。
 - `host` 支持 IP 或主机名；主机名在安装 TUN 路由前用客户端本地 DNS 解析一次
   （与 tcpdump 一致），解析出的所有 A/AAAA 地址都会参与匹配。解析失败会直接
   报错退出。`dns.mode = "server"` 时服务端视角的地址可能与此不同，这种场景请
@@ -348,6 +364,10 @@ filter = "tcp and port 443 and process curl and domain example.com"
   应用兼容性问题可回退到 1500。
 - 转发层每次读写 64 KiB，yamux 的 `split_send_size` 也是 64 KiB，减少帧头、
   flush 与连接驱动调度开销。
+- 用户态协议栈为每条 TCP 连接显式使用 64 KiB/方向的收发窗口（库默认约
+  320 KiB/份，单连接约 1.3 MiB；现在单条约 256 KiB）。并发转发的本地连接数
+  限制为 `mux.connections × mux.max_streams`，超出时 acceptor 等待而不是无限
+  创建任务；内存紧张时可调小这两个值。
 - 大流量排查时避免 `RUST_LOG=...=trace` 或 `[capture] per_packet = true`：
   逐包日志会同步格式化并写 stdout，明显拖慢 TUN 处理。
 - 跨境/高延迟链路下载大文件时，先确认客户端与服务端之间的实际带宽与 RTT
@@ -356,9 +376,10 @@ filter = "tcp and port 443 and process curl and domain example.com"
   当前逐包读写的 `tun`，在高吞吐场景下可显著减少 syscall 次数。
 
 # 日志排查
-默认只输出 `info` 级别日志（启动、路由安装、会话错误等）。逐条 TCP 连接、UDP
-数据报、DNS 查询与 ICMP 请求的拦截日志属于 `debug`/`trace`，因此正常浏览时不会
-刷屏。时间戳使用系统本地时区（RFC 3339，含时区偏移）。
+默认只输出 `info` 级别日志（启动、路由安装、会话错误等；配置了
+`[capture] filter` 时还包括抓包命中的流状态变化）。逐条 TCP 连接、UDP 数据报、
+DNS 查询与 ICMP 请求的拦截日志属于 `debug`/`trace`，因此正常浏览时不会刷屏。
+时间戳使用系统本地时区（RFC 3339，含时区偏移）。
 排查“包在哪一步丢失/失败”时，用 `RUST_LOG` 打开 `debug`（每条连接的关键阶段），
 需要逐包排查时使用 `trace`：
 

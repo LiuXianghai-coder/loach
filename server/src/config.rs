@@ -107,6 +107,8 @@ pub struct TimeoutConfig {
     #[serde(default = "default_connect_secs")]
     pub connect_secs: u64,
     /// 会话空闲超时时间。
+    ///
+    /// 整条会话共享：任一方向有数据都会重置，纯下载/纯上传不会被误判为空闲。
     #[serde(default = "default_idle_secs")]
     pub idle_secs: u64,
 }

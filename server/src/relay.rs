@@ -1,6 +1,6 @@
 //! 双向全双工转发：在隧道帧与真实 TCP 流之间搬运数据。
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
@@ -8,6 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use loach_common::{codec::TunnelCodec, protocol::Message};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::Notify,
     time::timeout,
 };
 use tokio_util::{codec::Framed, sync::CancellationToken};
@@ -36,6 +37,10 @@ pub struct RelayStats {
 /// 两个方向通过 [`tokio::join!`] 并行运行：某一方向失败时不会直接丢弃
 /// 另一方向正在发送的帧（否则对端可能读到半帧），而是通过
 /// [`CancellationToken`] 通知对方在两次收发之间停止，保证隧道上的帧始终完整。
+///
+/// `idle_timeout` 是**整条会话**的空闲时间：任一方向收到数据都会重置计时器。
+/// 不能按方向单独计时——纯下载或纯上传时另一方向可能长时间没有数据，但会话
+/// 依然活跃。
 pub async fn relay<T, U>(
     tunnel: Framed<T, TunnelCodec>,
     upstream: U,
@@ -50,27 +55,21 @@ where
     let cancel = CancellationToken::new();
     let cancel_reader = cancel.clone();
     let cancel_writer = cancel.clone();
+    // 会话级空闲计时器：任一方向收到数据都会通过 `activity` 重置。
+    let activity = Arc::new(Notify::new());
+    let idle_cancel = cancel.clone();
+    let idle_activity = Arc::clone(&activity);
 
     let client_to_upstream = async {
         let mut total = 0u64;
         let mut result = Ok(());
         loop {
-            if cancel_reader.is_cancelled() {
-                debug!(bytes = total, "收到停止信号，结束隧道 -> 目标转发");
-                break;
-            }
             let next = tokio::select! {
                 _ = cancel_reader.cancelled() => {
                     debug!(bytes = total, "收到停止信号，结束隧道 -> 目标转发");
                     break;
                 }
-                next = timeout(idle_timeout, tunnel_stream.next()) => match next {
-                    Ok(next) => next,
-                    Err(_) => {
-                        result = Err(anyhow!("timed out waiting for tunnel data"));
-                        break;
-                    }
-                },
+                next = tunnel_stream.next() => next,
             };
 
             let Some(frame) = next else {
@@ -80,18 +79,18 @@ where
 
             match frame {
                 Ok(Message::Data(payload)) => {
+                    // 收到客户端数据：重置整条会话的空闲计时器。
+                    activity.notify_one();
                     total += payload.len() as u64;
                     trace!(len = payload.len(), total, "隧道 -> 目标数据帧");
-                    match timeout(idle_timeout, upstream_write.write_all(&payload)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            result = Err(error).context("failed to write to upstream");
-                            break;
-                        }
-                        Err(_) => {
-                            result = Err(anyhow!("timed out writing to upstream"));
-                            break;
-                        }
+                    let written = tokio::select! {
+                        _ = cancel_reader.cancelled() => break,
+                        written = upstream_write.write_all(&payload) => written,
+                    };
+                    if let Err(error) = written {
+                        result = Err(error).context("failed to write to upstream");
+                        cancel.cancel();
+                        break;
                     }
                 }
                 Ok(Message::Close) => {
@@ -102,10 +101,12 @@ where
                     result = Err(anyhow!(
                         "unexpected handshake frame after session was established"
                     ));
+                    cancel.cancel();
                     break;
                 }
                 Err(error) => {
                     result = Err(error).context("failed to decode tunnel frame");
+                    cancel.cancel();
                     break;
                 }
             }
@@ -128,28 +129,19 @@ where
         let mut total = 0u64;
         let mut result = Ok(());
         loop {
-            if cancel_writer.is_cancelled() {
-                debug!(bytes = total, "收到停止信号，结束目标 -> 隧道转发");
-                break;
-            }
             let read = tokio::select! {
                 _ = cancel_writer.cancelled() => {
                     debug!(bytes = total, "收到停止信号，结束目标 -> 隧道转发");
                     break;
                 }
-                read = timeout(idle_timeout, upstream_read.read(&mut buffer)) => match read {
-                    Ok(read) => read,
-                    Err(_) => {
-                        result = Err(anyhow!("timed out waiting for upstream data"));
-                        break;
-                    }
-                },
+                read = upstream_read.read(&mut buffer) => read,
             };
 
             let read = match read {
                 Ok(read) => read,
                 Err(error) => {
                     result = Err(error).context("failed to read from upstream");
+                    cancel.cancel();
                     break;
                 }
             };
@@ -157,20 +149,20 @@ where
                 debug!(bytes = total, "目标主机读到 EOF，发送 Close 帧");
                 break;
             }
+            // 收到目标数据：重置整条会话的空闲计时器。
+            activity.notify_one();
             total += read as u64;
             trace!(len = read, total, "目标 -> 隧道数据帧");
 
             let frame = Message::Data(Bytes::copy_from_slice(&buffer[..read]));
-            match timeout(idle_timeout, tunnel_sink.send(frame)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    result = Err(error).context("failed to send data through tunnel");
-                    break;
-                }
-                Err(_) => {
-                    result = Err(anyhow!("timed out sending data through tunnel"));
-                    break;
-                }
+            let sent = tokio::select! {
+                _ = cancel_writer.cancelled() => break,
+                sent = tunnel_sink.send(frame) => sent,
+            };
+            if let Err(error) = sent {
+                result = Err(error).context("failed to send data through tunnel");
+                cancel.cancel();
+                break;
             }
         }
 
@@ -186,8 +178,38 @@ where
         (result, total)
     };
 
+    let idle_watchdog = async {
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(idle_timeout) => {
+                    idle_cancel.cancel();
+                    break;
+                }
+                _ = idle_activity.notified() => {}
+            }
+        }
+    };
+
+    let mut directions = Box::pin(async { tokio::join!(client_to_upstream, upstream_to_client) });
+    let mut completed = None;
+    let timed_out = tokio::select! {
+        // 会话自然结束时优先返回成功，避免与空闲计时器同时就绪时误报超时。
+        biased;
+        result = &mut directions => {
+            completed = Some(result);
+            false
+        }
+        _ = idle_watchdog => true,
+    };
     let ((client_result, client_to_upstream), (upstream_result, upstream_to_client)) =
-        tokio::join!(client_to_upstream, upstream_to_client);
+        match completed {
+            Some(pair) => pair,
+            None => directions.await,
+        };
+
+    if timed_out {
+        return Err(anyhow!("session idle for {idle_timeout:?}"));
+    }
 
     client_result?;
     upstream_result?;
@@ -306,5 +328,140 @@ mod tests {
 
         assert!(client.await.unwrap());
         target.abort();
+    }
+
+    /// 纯下载（只有目标 -> 客户端方向有数据）时，不能因为客户端长时间不发送
+    /// 数据而中断会话。
+    #[tokio::test]
+    async fn keeps_session_alive_during_download_only_traffic() {
+        const CHUNKS: usize = 15;
+        const CHUNK: &[u8] = &[0x5a; 100];
+
+        let (tunnel_server_side, tunnel_client_side) = tokio::io::duplex(16 * 1024);
+        let (upstream_proxy_side, mut upstream_target_side) = tokio::io::duplex(16 * 1024);
+
+        let target = tokio::spawn(async move {
+            for _ in 0..CHUNKS {
+                upstream_target_side.write_all(CHUNK).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            upstream_target_side.shutdown().await.unwrap();
+        });
+
+        let client = tokio::spawn(async move {
+            let mut framed = Framed::new(tunnel_client_side, TunnelCodec::new());
+            let mut received = 0usize;
+            while let Some(frame) = framed.next().await {
+                match frame.unwrap() {
+                    Message::Data(payload) => received += payload.len(),
+                    Message::Close => break,
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            received
+        });
+
+        // 各块间隔 50ms，总时长约 750ms，大于 500ms 的空闲超时。
+        let stats = timeout(
+            Duration::from_secs(5),
+            relay(
+                Framed::new(tunnel_server_side, TunnelCodec::new()),
+                upstream_proxy_side,
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("relay timed out")
+        .expect("download-only session must not hit the idle timeout");
+
+        assert_eq!(stats.upstream_to_client, (CHUNKS * CHUNK.len()) as u64);
+        assert_eq!(client.await.unwrap(), CHUNKS * CHUNK.len());
+        target.await.unwrap();
+    }
+
+    /// 纯上传（只有客户端 -> 目标方向有数据）时同样不能按方向判定空闲。
+    #[tokio::test]
+    async fn keeps_session_alive_during_upload_only_traffic() {
+        const CHUNKS: usize = 15;
+        const CHUNK: &[u8] = &[0xa5; 100];
+
+        let (tunnel_server_side, tunnel_client_side) = tokio::io::duplex(16 * 1024);
+        let (upstream_proxy_side, mut upstream_target_side) = tokio::io::duplex(16 * 1024);
+
+        let target = tokio::spawn(async move {
+            let mut received = 0usize;
+            let mut buffer = [0u8; 1024];
+            while let Ok(read) = upstream_target_side.read(&mut buffer).await {
+                if read == 0 {
+                    break;
+                }
+                received += read;
+                if received >= CHUNKS * CHUNK.len() {
+                    // 读完后关闭写方向，让 relay 的读方向看到 EOF。
+                    upstream_target_side.shutdown().await.unwrap();
+                }
+            }
+            received
+        });
+
+        let client = tokio::spawn(async move {
+            let mut framed = Framed::new(tunnel_client_side, TunnelCodec::new());
+            for _ in 0..CHUNKS {
+                framed
+                    .send(Message::Data(Bytes::from_static(CHUNK)))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            framed.send(Message::Close).await.unwrap();
+
+            while let Some(frame) = framed.next().await {
+                match frame.unwrap() {
+                    Message::Data(_) => {}
+                    Message::Close => break,
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        });
+
+        let stats = timeout(
+            Duration::from_secs(5),
+            relay(
+                Framed::new(tunnel_server_side, TunnelCodec::new()),
+                upstream_proxy_side,
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .expect("relay timed out")
+        .expect("upload-only session must not hit the idle timeout");
+
+        assert_eq!(stats.client_to_upstream, (CHUNKS * CHUNK.len()) as u64);
+        assert_eq!(target.await.unwrap(), CHUNKS * CHUNK.len());
+        client.await.unwrap();
+    }
+
+    /// 两个方向都没有数据时才按空闲超时关闭。
+    #[tokio::test]
+    async fn closes_session_when_both_directions_are_idle() {
+        let (tunnel_server_side, _tunnel_client_side) = tokio::io::duplex(8 * 1024);
+        let (upstream_proxy_side, _upstream_target_side) = tokio::io::duplex(8 * 1024);
+
+        let error = timeout(
+            Duration::from_secs(2),
+            relay(
+                Framed::new(tunnel_server_side, TunnelCodec::new()),
+                upstream_proxy_side,
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("relay should stop after the idle timeout")
+        .expect_err("an idle session should return an error");
+
+        assert!(
+            error.to_string().contains("idle"),
+            "unexpected error: {error}"
+        );
     }
 }

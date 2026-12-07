@@ -61,8 +61,8 @@ fn parse_ipv4(packet: &[u8]) -> Option<IcmpEchoRequest> {
     if packet[9] != 1 {
         return None;
     }
-    // 只处理未分片的报文。
-    if u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff != 0 {
+    // 只处理未分片的报文：MF 位与分片偏移都必须为 0。
+    if u16::from_be_bytes([packet[6], packet[7]]) & 0x3fff != 0 {
         return None;
     }
 
@@ -283,6 +283,16 @@ mod tests {
         let mut reply = ipv4_echo_packet();
         reply[20] = 0;
         assert!(parse_echo_request(&reply).is_none());
+
+        // MF 位置位的首片不是完整报文，不能当成 Echo Request 处理。
+        let mut fragmented = ipv4_echo_packet();
+        fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(parse_echo_request(&fragmented).is_none());
+
+        // 分片偏移非 0。
+        let mut offset = ipv4_echo_packet();
+        offset[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert!(parse_echo_request(&offset).is_none());
 
         assert!(parse_echo_request(&[]).is_none());
         assert!(parse_echo_request(&[0x45]).is_none());

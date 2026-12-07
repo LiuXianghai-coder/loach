@@ -37,6 +37,8 @@ const UDP_HEADER_LEN: usize = 8;
 const UDP_PROTOCOL: u8 = 17;
 /// UDP 会话空闲多久后关闭。
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 会话结束时尽力发送 Close 的超时时间，避免隧道背压时任务无法退出。
+const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// 每条会话最多缓存多少个待发送数据报；超出时丢弃新数据报。
 const UDP_QUEUE_DEPTH: usize = 64;
 
@@ -452,7 +454,7 @@ async fn run_flow(
         }
     }
 
-    let _ = sink.send(Message::Close).await;
+    let _ = timeout(CLOSE_SEND_TIMEOUT, sink.send(Message::Close)).await;
     flows.remove(key, id);
 }
 

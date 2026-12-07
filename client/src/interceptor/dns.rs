@@ -6,7 +6,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -41,6 +41,12 @@ const DNS_TYPE_A: u16 = 1;
 const DNS_CLASS_IN: u16 = 1;
 /// 直连域名应答的 TTL（秒）。
 const DIRECT_TTL: u32 = 60;
+/// 启动时解析出的地址可以复用多久。
+///
+/// 超过后改用查询时通过物理网卡重新解析，避免客户端长时间运行后继续使用
+/// 已经漂移的地址。查询时解析不可用（非 Linux、无权限等）时会回退到服务端
+/// 解析，因此过期不会导致域名无法访问。
+const STARTUP_ADDRESS_TTL: Duration = Duration::from_secs(300);
 
 /// 配置中的直连域名，以及启动时在本地解析出的地址。
 ///
@@ -65,6 +71,8 @@ pub struct DirectDomains {
 struct DirectDomainEntry {
     domain: String,
     addresses: Vec<IpAddr>,
+    /// 启动时本地解析完成的时刻。
+    resolved_at: Instant,
 }
 
 impl DirectDomains {
@@ -93,6 +101,7 @@ impl DirectDomains {
                     entries.push(DirectDomainEntry {
                         domain: domain.clone(),
                         addresses,
+                        resolved_at: Instant::now(),
                     });
                 }
                 Ok(Err(error)) => {
@@ -120,14 +129,15 @@ impl DirectDomains {
         addresses
     }
 
-    /// 返回启动时已解析出的地址，仅当查询名与配置域名完全一致时。
+    /// 返回启动时已解析出的地址，仅当查询名与配置域名完全一致且结果未过期时。
     ///
-    /// 子域名的地址无法在启动时预知，不能复用父域名的地址。
+    /// 子域名的地址无法在启动时预知，不能复用父域名的地址；过期后调用方
+    /// 会改为在查询时重新解析，避免长期使用已经漂移的地址。
     fn startup_addresses_for(&self, name: &str) -> Option<&[IpAddr]> {
         let name = normalize_name(name);
         self.entries
             .iter()
-            .find(|entry| entry.domain == name)
+            .find(|entry| entry.domain == name && entry.resolved_at.elapsed() < STARTUP_ADDRESS_TTL)
             .map(|entry| entry.addresses.as_slice())
     }
 
@@ -1090,10 +1100,12 @@ mod tests {
                 DirectDomainEntry {
                     domain: "example.com".to_owned(),
                     addresses: vec!["1.2.3.4".parse().unwrap()],
+                    resolved_at: Instant::now(),
                 },
                 DirectDomainEntry {
                     domain: "sub.example.com".to_owned(),
                     addresses: vec!["5.6.7.8".parse().unwrap()],
+                    resolved_at: Instant::now(),
                 },
             ],
         };
@@ -1134,6 +1146,35 @@ mod tests {
                 "5.6.7.8".parse::<IpAddr>().unwrap(),
             ]
         );
+    }
+
+    #[test]
+    fn expires_startup_addresses_after_ttl() {
+        let entry = |resolved_at| DirectDomainEntry {
+            domain: "example.com".to_owned(),
+            addresses: vec!["1.2.3.4".parse().unwrap()],
+            resolved_at,
+        };
+        let fresh = DirectDomains {
+            domains: vec!["example.com".to_owned()],
+            entries: vec![entry(Instant::now())],
+        };
+        assert!(fresh.startup_addresses_for("example.com").is_some());
+
+        let stale = DirectDomains {
+            domains: vec!["example.com".to_owned()],
+            entries: vec![entry(
+                Instant::now()
+                    .checked_sub(STARTUP_ADDRESS_TTL + Duration::from_secs(1))
+                    .expect("test instant should be representable"),
+            )],
+        };
+        assert!(
+            stale.startup_addresses_for("example.com").is_none(),
+            "过期的启动解析结果必须重新解析"
+        );
+        // 域名匹配本身不受过期影响，仍会走查询时解析。
+        assert!(stale.matches("example.com"));
     }
 
     #[test]

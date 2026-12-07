@@ -32,6 +32,13 @@ use crate::{
 /// TCP 在 IP 头中的协议号。
 const TCP_PROTOCOL: u8 = 6;
 
+/// 用户态协议栈每条 TCP 连接的单向窗口（字节）。
+///
+/// netstack-smoltcp 会为每个 socket 分配 4 份该大小的缓冲（smoltcp 收发
+/// 缓冲 + 异步读写环）。库默认约 320 KiB/份，单条连接约 1.3 MiB；本机应用
+/// 到用户态协议栈的 RTT 极低，64 KiB 已足够，高并发时能显著降低内存占用。
+const TCP_SOCKET_BUFFER_SIZE: u32 = 64 * 1024;
+
 /// 读取 IPv4/IPv6 包头中的上层协议号。
 fn ip_protocol(packet: &[u8]) -> Option<u8> {
     match packet.first().map(|byte| byte >> 4) {
@@ -139,6 +146,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         );
     }
     let installed = install_routes(config, &device_name, &server_ips, &direct_addrs);
+    let ipv6_ready = installed.ipv6_ready;
     let direct_resolver = Arc::new(super::dns::DirectResolver::new(installed.dns_upstreams));
     let direct_routes = installed.direct;
     let _routes = installed.guard;
@@ -161,6 +169,8 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         .mtu(tun_mtu as usize)
         .stack_buffer_size(2048)
         .tcp_buffer_size(4096)
+        .tcp_recv_buffer_size(TCP_SOCKET_BUFFER_SIZE)
+        .tcp_send_buffer_size(TCP_SOCKET_BUFFER_SIZE)
         .build()
         .context("failed to build userspace TCP/IP stack")?;
     let tcp_listener = tcp_listener.context("userspace stack did not create a TCP listener")?;
@@ -199,8 +209,24 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     if config.dns.filter_aaaa && !intercept_dns {
         warn!("dns.filter_aaaa 仅在 dns.mode = \"server\" 时生效");
     }
-    // 服务端没有 IPv6 出口时自动过滤 AAAA，优先使用 IPv4。
-    let filter_aaaa = effective_filter_aaaa(config, server_ipv6);
+    // 服务端没有 IPv6 出口时自动过滤 AAAA，优先使用 IPv4；客户端没有可用的
+    // IPv6 TUN 地址、或 route.cidrs 中没有 IPv6 网段时也必须过滤，否则应用
+    // 可能直接使用物理 IPv6 绕过代理。
+    let ipv6_proxied = ipv6_proxying_enabled(config, ipv6_ready);
+    let filter_aaaa = effective_filter_aaaa(config, server_ipv6) || !ipv6_proxied;
+    if server_ipv6 && !ipv6_proxied {
+        if intercept_dns {
+            info!(
+                "未启用 IPv6 代理（缺少可用的 tun.ipv6_address 或 IPv6 网段），\
+                 已自动过滤 AAAA 查询，避免应用改用未经代理的 IPv6"
+            );
+        } else {
+            warn!(
+                "未启用 IPv6 代理（缺少可用的 tun.ipv6_address 或 IPv6 网段）且 \
+                 dns.mode = \"client\"，应用可能直接使用物理 IPv6 绕过代理"
+            );
+        }
+    }
     let direct_domains = Arc::new(direct_domains);
     let forward_direct = Arc::clone(&direct_domains);
     let forward_resolver = Arc::clone(&direct_resolver);
@@ -224,8 +250,12 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                     packets += 1;
                     trace!(len = packet.len(), packets, "TUN -> netstack IP 包");
                     // 抓包过滤本身有一定开销；日志级别未打开时完全跳过。
+                    // 配置了 `capture.filter` 时，状态变化日志以 info 输出，
+                    // 因此默认级别下也需要解析；没有 filter 时仍只在
+                    // debug/trace 下解析，避免正常使用时的逐包开销。
                     let capture_log_enabled = tracing::enabled!(tracing::Level::DEBUG)
-                        || tracing::enabled!(tracing::Level::TRACE);
+                        || tracing::enabled!(tracing::Level::TRACE)
+                        || (capture.filtered() && tracing::enabled!(tracing::Level::INFO));
                     if capture_log_enabled {
                         if let Some(hit) = capture.observe(&packet, forward_cache.as_deref()) {
                             let message = if capture.filtered() {
@@ -396,8 +426,15 @@ fn disable_ipv6_proxying(mut config: ClientConfig) -> ClientConfig {
 }
 
 /// 是否过滤 AAAA 查询：显式配置或服务端没有 IPv6 出口。
+///
+/// 调用方还需要合并 [`ipv6_proxying_enabled`] 的结果（见 `run`）。
 fn effective_filter_aaaa(config: &ClientConfig, server_ipv6: bool) -> bool {
     config.dns.filter_aaaa || !server_ipv6
+}
+
+/// 客户端是否真正在代理 IPv6：TUN 有可用地址，且 `route.cidrs` 包含 IPv6 网段。
+fn ipv6_proxying_enabled(config: &ClientConfig, ipv6_ready: bool) -> bool {
+    ipv6_ready && config.route.cidrs.iter().any(|cidr| cidr.contains(':'))
 }
 
 /// 加载服务端 DNS 缓存；仅 `dns.mode = "server"` 且开启缓存时使用。
@@ -471,14 +508,21 @@ async fn resolve_server(address: &str) -> Result<Vec<SocketAddr>> {
 }
 
 async fn accept_connections(mut tcp_listener: TcpListener, pool: Arc<MuxPool>) -> Result<()> {
+    // 与连接池容量一致：池已满时让 acceptor 等待，而不是为每个新连接
+    // 无限创建转发任务（每个任务还会持有用户态协议栈的 socket 缓冲）。
+    let limit = Arc::new(tokio::sync::Semaphore::new(pool.capacity()));
     let mut connections = JoinSet::new();
     while let Some((stream, local_addr, remote_addr)) = tcp_listener.next().await {
+        let Ok(permit) = Arc::clone(&limit).acquire_owned().await else {
+            break;
+        };
         let target = TargetAddr::from(remote_addr);
         debug!(%local_addr, target = %target, "准备打开 mux stream");
         debug!(%local_addr, target = %target, "拦截到 TCP 连接");
 
         let pool = Arc::clone(&pool);
         connections.spawn(async move {
+            let _permit = permit;
             match pool.connect(target.clone()).await {
                 Ok(tunnel) => {
                     debug!(%local_addr, target = %target, "mux stream 已建立，开始双向转发");
@@ -603,6 +647,22 @@ cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
         assert_eq!(adjusted.tun.ipv6_address, None);
         assert_eq!(adjusted.route.cidrs, vec!["0.0.0.0/0".to_owned()]);
         assert_eq!(config.tun.ipv6_address.as_deref(), Some("fd00::1/64"));
+    }
+
+    #[test]
+    fn detects_ipv6_proxying_from_tun_and_routes() {
+        let mut config = sample_config();
+        assert!(
+            !ipv6_proxying_enabled(&config, true),
+            "没有 IPv6 网段时不应认为在代理 IPv6"
+        );
+
+        config.route.cidrs.push("2000::/3".to_owned());
+        assert!(ipv6_proxying_enabled(&config, true));
+        assert!(
+            !ipv6_proxying_enabled(&config, false),
+            "TUN 没有 IPv6 地址时不应认为在代理 IPv6"
+        );
     }
 
     #[test]

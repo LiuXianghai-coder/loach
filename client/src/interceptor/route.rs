@@ -67,6 +67,11 @@ pub(super) struct InstalledRoutes {
     /// 必须在安装 TUN 路由之前采集；为空表示无法直接查询，调用方会
     /// 回退到经服务端解析。
     pub(super) dns_upstreams: Vec<(IpAddr, String)>,
+    /// TUN 是否具备可用的 IPv6 地址。
+    ///
+    /// 为 `false` 时 IPv6 流量不会进入 TUN，调用方应过滤 AAAA 查询，
+    /// 否则应用可能直接使用物理 IPv6 绕过代理。
+    pub(super) ipv6_ready: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -147,6 +152,11 @@ pub(super) fn install(
             guard: RouteGuard,
             direct: DirectRoutes,
             dns_upstreams: Vec::new(),
+            // 非 Linux/Windows 平台需要手动配置 IPv6 地址；按配置判断。
+            ipv6_ready: config.tun.ipv6_address.is_some()
+                || parse_cidr(&config.tun.address)
+                    .map(|(address, _)| address.is_ipv6())
+                    .unwrap_or(false),
         }
     }
 }
@@ -540,6 +550,7 @@ fn install_linux(
             guard,
             direct,
             dns_upstreams,
+            ipv6_ready,
         };
     }
 
@@ -588,6 +599,7 @@ fn install_linux(
                         guard,
                         direct,
                         dns_upstreams,
+                        ipv6_ready,
                     };
                 }
             }
@@ -601,6 +613,7 @@ fn install_linux(
                     guard,
                     direct,
                     dns_upstreams,
+                    ipv6_ready,
                 };
             }
         }
@@ -653,6 +666,7 @@ fn install_linux(
         guard,
         direct,
         dns_upstreams,
+        ipv6_ready,
     }
 }
 
@@ -1704,6 +1718,7 @@ fn install_windows(
             guard,
             direct,
             dns_upstreams: Vec::new(),
+            ipv6_ready,
         };
     }
 
@@ -1719,6 +1734,7 @@ fn install_windows(
                 guard,
                 direct,
                 dns_upstreams: Vec::new(),
+                ipv6_ready,
             };
         }
     };
@@ -1803,6 +1819,7 @@ fn install_windows(
                     guard,
                     direct,
                     dns_upstreams: Vec::new(),
+                    ipv6_ready,
                 };
             }
         }
@@ -1882,6 +1899,7 @@ fn install_windows(
         guard,
         direct,
         dns_upstreams: Vec::new(),
+        ipv6_ready,
     }
 }
 

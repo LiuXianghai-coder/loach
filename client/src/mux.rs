@@ -89,6 +89,13 @@ impl MuxPool {
         }
     }
 
+    /// 连接池可同时承载的会话（逻辑 stream）上限。
+    ///
+    /// 拦截层用它限制并发转发的本地连接数，避免超出池容量后任务无限堆积。
+    pub fn capacity(&self) -> usize {
+        self.options.max_connections * self.options.max_streams
+    }
+
     /// 打开一条到 `target` 的会话。
     pub async fn connect(&self, target: TargetAddr) -> Result<Tunnel<PooledStream>> {
         let stream = self.open_stream().await?;
@@ -116,8 +123,9 @@ impl MuxPool {
                     .cloned();
 
                 if let Some(connection) = candidate {
-                    connection.active.fetch_add(1, Ordering::Relaxed);
-                    Selection::Use(connection)
+                    let slot =
+                        ActiveSlot::new(Arc::clone(&connection.active), Arc::clone(&self.notify));
+                    Selection::Use(connection, slot)
                 } else if state.connections.len() + state.dialing < self.options.max_connections {
                     state.dialing += 1;
                     Selection::Dial
@@ -127,17 +135,16 @@ impl MuxPool {
             };
 
             match selection {
-                Selection::Use(connection) => match connection.client.open_stream().await {
+                Selection::Use(connection, slot) => match connection.client.open_stream().await {
                     Ok(stream) => {
                         return Ok(PooledStream {
                             inner: FuturesAsyncReadCompatExt::compat(stream),
-                            active: Arc::clone(&connection.active),
-                            notify: Arc::clone(&self.notify),
+                            _slot: slot,
                         });
                     }
                     Err(error) => {
-                        connection.active.fetch_sub(1, Ordering::Relaxed);
-                        self.notify.notify_one();
+                        // Drop 归还槽位，即使调用方在等待期间被取消也不会泄漏。
+                        drop(slot);
                         if error.is_closed() {
                             self.remove(&connection).await;
                         }
@@ -205,23 +212,39 @@ struct PooledConnection {
 }
 
 enum Selection {
-    Use(Arc<PooledConnection>),
+    Use(Arc<PooledConnection>, ActiveSlot),
     Dial,
     Wait,
+}
+
+/// 一条已占用的 stream 槽位；销毁时归还计数并唤醒等待者。
+///
+/// 计数在 `MuxPool::open_stream` 拿到槽位时立即增加，如果后续 `await`
+/// 期间 future 被取消，`ActiveSlot` 的 `Drop` 仍会归还槽位。
+struct ActiveSlot {
+    active: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl ActiveSlot {
+    fn new(active: Arc<AtomicUsize>, notify: Arc<Notify>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self { active, notify }
+    }
+}
+
+impl Drop for ActiveSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
 }
 
 /// 连接池中的一条 stream；销毁时释放该连接的并发槽位。
 pub struct PooledStream {
     inner: Compat<MuxStream>,
-    active: Arc<AtomicUsize>,
-    notify: Arc<Notify>,
-}
-
-impl Drop for PooledStream {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
-        self.notify.notify_one();
-    }
+    /// 只用于在 Drop 时归还槽位，本身不被读取。
+    _slot: ActiveSlot,
 }
 
 impl AsyncRead for PooledStream {
@@ -329,6 +352,35 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn reports_pool_capacity() {
+        let pool = MuxPool::new(
+            Vec::new(),
+            Authenticator::new("secret").unwrap(),
+            MuxOptions::new(3, 8),
+        );
+        assert_eq!(pool.capacity(), 24);
+    }
+
+    #[tokio::test]
+    async fn active_slot_is_released_when_dropped() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+
+        let slot = ActiveSlot::new(Arc::clone(&active), Arc::clone(&notify));
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+
+        // 模拟 open_stream 在等待期间被取消：槽位随 guard 一起释放。
+        drop(slot);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        assert!(
+            timeout(Duration::from_millis(100), notify.notified())
+                .await
+                .is_ok(),
+            "释放槽位后应唤醒等待者"
+        );
+    }
 
     async fn send_server_preface(socket: &mut TcpStream) {
         socket

@@ -38,7 +38,11 @@ pub struct ClientConfig {
 
 impl Display for ClientConfig {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Disp.val={val}", val = self.server)
+        write!(
+            f,
+            "server={} tun={} mtu={}",
+            self.server.address, self.tun.name, self.tun.mtu
+        )
     }
 }
 
@@ -380,6 +384,15 @@ filter_aaaa = false
         assert!(!config.dns.filter_aaaa);
         assert!(config.dns.cache);
         assert_eq!(config.dns.cache_file, None);
+    }
+
+    #[test]
+    fn displays_config_summary() {
+        let config = ClientConfig::parse(SAMPLE).unwrap();
+        assert_eq!(
+            config.to_string(),
+            "server=127.0.0.1:8443 tun=loach0 mtu=1500"
+        );
     }
 
     #[test]

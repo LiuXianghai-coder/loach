@@ -13,7 +13,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 /// 首包识别最多缓存多少字节。
-const MAX_SNIFF_BYTES: usize = 16 * 1024;
+pub(super) const MAX_SNIFF_BYTES: usize = 16 * 1024;
 
 /// 识别结果：首包字节（必须原样转发）以及识别出的域名。
 #[derive(Debug)]
@@ -66,12 +66,16 @@ where
     Sniffed { prefix, domain }
 }
 
-enum Classify {
+pub(super) enum Classify {
     NeedMore,
     Done(Option<String>),
 }
 
-fn classify(buffer: &[u8]) -> Classify {
+/// 对已经读到的字节做增量识别。
+///
+/// 隧道建立后，如果首包没有在 [`sniff_initial`] 的等待窗口内到达，调用方
+/// 可以继续用它在首个上行数据到达时判断是否需要改走直连。
+pub(super) fn classify(buffer: &[u8]) -> Classify {
     if buffer.is_empty() {
         return Classify::NeedMore;
     }
@@ -82,28 +86,58 @@ fn classify(buffer: &[u8]) -> Classify {
 }
 
 /// 缓冲区以 TLS 握手记录开头时返回 `Some`；否则返回 `None` 交给 HTTP。
+///
+/// TLS 允许一个握手消息跨多个记录，部分客户端也会把 ClientHello 拆成多个
+/// 记录发送；这里把连续的握手记录拼接起来，等 ClientHello 完整后再解析 SNI。
 fn classify_tls(buffer: &[u8]) -> Option<Classify> {
     if buffer[0] != 0x16 {
         return None;
     }
-    if buffer.len() == 1 {
-        return Some(Classify::NeedMore);
+    let mut offset = 0usize;
+    let mut handshake = Vec::new();
+    loop {
+        if buffer.len() < offset + 5 {
+            return Some(Classify::NeedMore);
+        }
+        // 握手消息还没收完整就出现其他类型的记录：无法继续拼接。
+        if buffer[offset] != 0x16 || buffer[offset + 1] != 0x03 {
+            return Some(Classify::Done(None));
+        }
+        let record_len = usize::from(u16::from_be_bytes([buffer[offset + 3], buffer[offset + 4]]));
+        let end = offset + 5 + record_len;
+        if end > MAX_SNIFF_BYTES || handshake.len() + record_len > MAX_SNIFF_BYTES {
+            return Some(Classify::Done(None));
+        }
+        if buffer.len() < end {
+            return Some(Classify::NeedMore);
+        }
+        handshake.extend_from_slice(&buffer[offset + 5..end]);
+        offset = end;
+
+        if handshake.len() >= 4 {
+            if handshake[0] != 0x01 {
+                // 首个握手消息不是 ClientHello，不会再出现 SNI。
+                return Some(Classify::Done(None));
+            }
+            let Some(hello_len) = read_u24(&handshake[1..4]) else {
+                return Some(Classify::Done(None));
+            };
+            let total = 4 + hello_len;
+            if total > MAX_SNIFF_BYTES {
+                return Some(Classify::Done(None));
+            }
+            if handshake.len() >= total {
+                return Some(Classify::Done(client_hello_server_name(
+                    &handshake[..total],
+                )));
+            }
+        }
+
+        if offset == buffer.len() {
+            // 已读记录都消费完，ClientHello 仍未完整。
+            return Some(Classify::NeedMore);
+        }
     }
-    if buffer[1] != 0x03 {
-        return Some(Classify::Done(None));
-    }
-    if buffer.len() < 5 {
-        return Some(Classify::NeedMore);
-    }
-    let record_len = usize::from(u16::from_be_bytes([buffer[3], buffer[4]]));
-    let total = 5 + record_len;
-    if total > MAX_SNIFF_BYTES {
-        return Some(Classify::Done(None));
-    }
-    if buffer.len() < total {
-        return Some(Classify::NeedMore);
-    }
-    Some(Classify::Done(tls_server_name(&buffer[..total])))
 }
 
 const HTTP_METHODS: &[&[u8]] = &[
@@ -255,13 +289,18 @@ pub(super) fn normalize_domain_name(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// 从 TLS ClientHello 中提取 SNI。
+/// 从单条 TLS 记录中提取 ClientHello 的 SNI。
 pub(super) fn tls_server_name(payload: &[u8]) -> Option<String> {
     if payload.len() < 5 || payload[0] != 0x16 || payload[1] != 0x03 {
         return None;
     }
     let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
     let record = payload.get(5..5 + record_len)?;
+    client_hello_server_name(record)
+}
+
+/// 从完整的 ClientHello 握手消息中提取 SNI。
+fn client_hello_server_name(record: &[u8]) -> Option<String> {
     if record.first().copied()? != 0x01 {
         return None;
     }
@@ -441,6 +480,31 @@ mod tests {
     fn extracts_tls_sni() {
         let hello = tls_client_hello("secure.example.com");
         assert_eq!(classify_done(&hello).as_deref(), Some("secure.example.com"));
+    }
+
+    /// 把单条 ClientHello 记录的握手体重新拆成两条记录。
+    fn split_tls_record(record: &[u8], split: usize) -> Vec<u8> {
+        let handshake = &record[5..];
+        let (first, second) = handshake.split_at(split);
+        let mut output = Vec::new();
+        for part in [first, second] {
+            output.extend_from_slice(&[0x16, 0x03, 0x01]);
+            output.extend_from_slice(&(part.len() as u16).to_be_bytes());
+            output.extend_from_slice(part);
+        }
+        output
+    }
+
+    #[test]
+    fn extracts_tls_sni_across_multiple_records() {
+        let hello = tls_client_hello("secure.example.com");
+        let split_at = 17;
+        let split = split_tls_record(&hello, split_at);
+        assert!(
+            matches!(classify(&split[..5 + split_at]), Classify::NeedMore),
+            "partial handshake must wait for more records"
+        );
+        assert_eq!(classify_done(&split).as_deref(), Some("secure.example.com"));
     }
 
     #[test]

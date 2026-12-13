@@ -45,6 +45,8 @@ exclude = ["127.0.0.0/8"]
 #   *.example.com    匹配子域名（不匹配 example.com 本身）
 # 命中后从物理网卡直接连接目标，不经过 loach-server；仅覆盖能识别域名的
 # HTTP/HTTPS TCP 连接（QUIC/HTTP3、ECH、ICMP 等仍走代理）。
+# 首包晚于 300ms 到达（预连接、空闲 socket）时，隧道建立后仍会检查首个
+# 上行数据；命中排除域名且服务端尚未发言时会关闭隧道改走直连。
 # dns.mode = "server" 时这些域名只通过物理网卡本地解析，不读写服务端 DNS 缓存。
 # exclude_domains = ["example.com", "*.corp.internal"]
 

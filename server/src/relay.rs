@@ -50,6 +50,24 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    relay_with_prefetch(tunnel, upstream, idle_timeout, None).await
+}
+
+/// 与 [`relay`] 相同，但可以先处理一帧在建立目标连接期间已经收到的隧道帧。
+///
+/// 客户端会在握手后立即开始发送数据，而服务端可能还在连接目标主机。
+/// [`handle_stream`](crate) 在等待连接时缓存了第一帧，这里先把它交给转发
+/// 逻辑（可能是数据，也可能是半关闭 Close），避免丢数据或重复发送。
+pub async fn relay_with_prefetch<T, U>(
+    tunnel: Framed<T, TunnelCodec>,
+    upstream: U,
+    idle_timeout: Duration,
+    prefetched: Option<Message>,
+) -> Result<RelayStats>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut tunnel_sink, mut tunnel_stream) = tunnel.split();
     let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
     let cancel = CancellationToken::new();
@@ -63,13 +81,18 @@ where
     let client_to_upstream = async {
         let mut total = 0u64;
         let mut result = Ok(());
+        let mut prefetched = prefetched;
         loop {
-            let next = tokio::select! {
-                _ = cancel_reader.cancelled() => {
-                    debug!(bytes = total, "收到停止信号，结束隧道 -> 目标转发");
-                    break;
+            let next = if let Some(frame) = prefetched.take() {
+                Some(Ok(frame))
+            } else {
+                tokio::select! {
+                    _ = cancel_reader.cancelled() => {
+                        debug!(bytes = total, "收到停止信号，结束隧道 -> 目标转发");
+                        break;
+                    }
+                    next = tunnel_stream.next() => next,
                 }
-                next = tunnel_stream.next() => next,
             };
 
             let Some(frame) = next else {
@@ -281,6 +304,56 @@ mod tests {
         );
         assert_eq!(client.await.unwrap(), b"ping");
         echo.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writes_prefetched_data_before_tunnel_frames() {
+        let (tunnel_server_side, tunnel_client_side) = tokio::io::duplex(8 * 1024);
+        let (upstream_proxy_side, mut upstream_target_side) = tokio::io::duplex(8 * 1024);
+
+        let client = tokio::spawn(async move {
+            let mut framed = Framed::new(tunnel_client_side, TunnelCodec::new());
+            framed
+                .send(Message::Data(Bytes::from_static(b"later")))
+                .await
+                .unwrap();
+            framed.send(Message::Close).await.unwrap();
+            while let Some(frame) = framed.next().await {
+                if matches!(frame.unwrap(), Message::Close) {
+                    break;
+                }
+            }
+        });
+
+        let target = tokio::spawn(async move {
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 16];
+            while received.len() < 10 {
+                let read = upstream_target_side.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..read]);
+            }
+            received
+        });
+
+        let stats = timeout(
+            Duration::from_secs(5),
+            relay_with_prefetch(
+                Framed::new(tunnel_server_side, TunnelCodec::new()),
+                upstream_proxy_side,
+                Duration::from_secs(5),
+                Some(Message::Data(Bytes::from_static(b"early"))),
+            ),
+        )
+        .await
+        .expect("relay timed out")
+        .unwrap();
+
+        assert_eq!(stats.client_to_upstream, 10);
+        assert_eq!(target.await.unwrap(), b"earlylater");
+        client.await.unwrap();
     }
 
     #[tokio::test]

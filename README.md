@@ -242,6 +242,12 @@ exclude_domains = ["corp.internal", "*.example.com"]
 300ms：HTTP/HTTPS 客户端通常会立即发送请求，服务端先发言的协议（如 SMTP/
 IMAP）会多等这段时间。
 
+预连接、连接池空闲 socket 等场景下，TCP 已建立但首包可能在 300ms 之后才
+发送。这类连接会先按隧道转发，但客户端会继续检查第一个上行数据：如果从中
+识别出的域名命中 `exclude_domains`，且服务端还没有返回任何数据，客户端会
+关闭隧道 stream 并改用物理网卡直连。服务端先发言的协议无法安全切换，会保持
+隧道转发。
+
 - 匹配语义：`example.com` 只匹配自身；`*.example.com` 匹配其子域名（至少
   多一级标签），**不匹配** `example.com` 本身。大小写不敏感，忽略末尾的点。
 - `dns.mode = "server"` 时，命中 `exclude_domains` 的 DNS 查询只通过物理网卡

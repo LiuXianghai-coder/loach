@@ -25,7 +25,10 @@ use super::dns_cache::DnsCache;
 /// 等待服务端 DNS 响应的超时时间。
 const DNS_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// 查询时直接向单个上游 DNS 解析直连域名的超时时间。
-const DIRECT_QUERY_TIMEOUT: Duration = Duration::from_millis(1200);
+///
+/// 本地 DNS 抖动或链路拥塞时 1s 级的超时会导致直连域名偶发 SERVFAIL，
+/// 这里放宽到 3s；失败后仍会依次尝试其他上游。
+const DIRECT_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const DNS_PORT: u16 = 53;
 const DNS_HEADER_LEN: usize = 12;
 const UDP_HEADER_LEN: usize = 8;

@@ -14,18 +14,29 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use futures_util::{SinkExt, StreamExt};
-use loach_common::{crypto::Authenticator, protocol::TargetAddr, tls::ClientTls};
+use bytes::Bytes;
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use loach_common::{
+    crypto::Authenticator,
+    protocol::{Message, TargetAddr},
+    tls::ClientTls,
+};
 use netstack_smoltcp::{StackBuilder, TcpListener};
-use tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
 use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
 use super::direct::DirectConnector;
 use super::dns_cache::{DnsCache, default_cache_path};
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
-use super::sniff::{PrefixedStream, sniff_initial};
+use super::sniff::{Classify, MAX_SNIFF_BYTES, PrefixedStream, classify, sniff_initial};
 use crate::domain::DomainPatterns;
+use crate::tunnel::Tunnel;
 use crate::{
     config::{ClientConfig, DnsMode, parse_cidr},
     mux::{MuxOptions, MuxPool},
@@ -39,6 +50,21 @@ const TCP_PROTOCOL: u8 = 6;
 /// HTTP/HTTPS 客户端在连接建立后立即发送请求；只有服务端先发言的协议
 /// （如 SMTP/IMAP）需要等满这个时间再按隧道转发。
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// 隧道建立后，等待迟到首包以判断是否应改走直连的额外时间。
+///
+/// 预连接、连接池空闲 socket 等场景下，TCP 已建立但 ClientHello/HTTP 请求
+/// 可能在 300ms 之后才发出；这段窗口用于在首包数据到达后重新做一次识别。
+const LATE_SNIFF_HOLD: Duration = Duration::from_secs(2);
+
+/// 尽力发送隧道 Close 帧的超时时间。
+const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 切换为直连前通知服务端关闭 tunnel stream 的超时时间。
+const SWITCH_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 隧道转发单次读取的字节数。
+const RELAY_BUFFER_SIZE: usize = 64 * 1024;
 
 /// 用户态协议栈每条 TCP 连接的单向窗口（字节）。
 ///
@@ -578,83 +604,60 @@ async fn accept_connections(
 
             if excluded {
                 let name = domain.as_deref().unwrap_or("-");
-                let mut upstream = match direct.connect(remote_addr).await {
-                    Ok(upstream) => upstream,
-                    Err(error) => {
-                        // 命中排除列表时不允许回退到 loach-server，否则
-                        // 请求仍会经过服务端，违背 exclude_domains 的语义。
-                        warn!(
-                            %local_addr,
-                            target = %target,
-                            domain = %name,
-                            %error,
-                            "直连域名无法建立物理网卡连接，已关闭本地连接"
-                        );
-                        return;
-                    }
-                };
-                debug!(
-                    %local_addr,
-                    target = %target,
-                    domain = %name,
-                    "直连域名：通过物理网卡直接转发"
-                );
-                if !sniffed.prefix.is_empty() {
-                    match timeout(Duration::from_secs(10), upstream.write_all(&sniffed.prefix))
-                        .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => {
-                            debug!(
-                                %local_addr,
-                                target = %target,
-                                domain = %name,
-                                %error,
-                                "写入直连目标失败"
-                            );
-                            return;
-                        }
-                        Err(_) => {
-                            debug!(
-                                %local_addr,
-                                target = %target,
-                                domain = %name,
-                                "写入直连目标超时"
-                            );
-                            return;
-                        }
-                    }
-                }
-                if let Err(error) = super::direct::relay(stream, upstream).await {
-                    let closed = loach_common::error::is_connection_closed(error.chain());
-                    let error = loach_common::error::format_chain(error.chain());
-                    if closed {
-                        debug!(
-                            %local_addr,
-                            target = %target,
-                            domain = %name,
-                            %error,
-                            "直连转发因对端断开而结束"
-                        );
-                    } else {
-                        warn!(
-                            %local_addr,
-                            target = %target,
-                            domain = %name,
-                            %error,
-                            "直连转发失败"
-                        );
-                    }
-                }
+                forward_direct(
+                    stream,
+                    sniffed.prefix,
+                    remote_addr,
+                    local_addr,
+                    &target,
+                    name,
+                    direct.as_ref(),
+                )
+                .await;
                 return;
             }
 
             // 未命中排除列表：把已读取的首包拼回本地流，交给隧道转发。
             let local = PrefixedStream::new(sniffed.prefix, stream);
+            // 首包未能在 300ms 内给出结论时（预连接、连接池空闲 socket 等），
+            // 隧道建立后继续用首个上行数据识别；命中排除列表且服务端尚未发言
+            // 时关闭隧道改走物理网卡直连。
+            let late_exclusion = !exclude_domains.is_empty() && domain.is_none();
             match pool.connect(target.clone()).await {
                 Ok(tunnel) => {
                     debug!(%local_addr, target = %target, "mux stream 已建立，开始双向转发");
-                    if let Err(error) = tunnel.relay(local).await {
+                    let result = if late_exclusion {
+                        match relay_tunneled(local, tunnel, &target, exclude_domains.as_ref()).await
+                        {
+                            TunnelOutcome::Finished(result) => result,
+                            TunnelOutcome::SwitchToDirect {
+                                local,
+                                pending,
+                                domain,
+                            } => {
+                                debug!(
+                                    %local_addr,
+                                    target = %target,
+                                    %domain,
+                                    "迟到首包命中直连域名，改为物理网卡直连"
+                                );
+                                forward_direct(
+                                    local,
+                                    pending,
+                                    remote_addr,
+                                    local_addr,
+                                    &target,
+                                    &domain,
+                                    direct.as_ref(),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    } else {
+                        tunnel.relay(local).await
+                    };
+                    if let Err(error) = result {
                         let closed = loach_common::error::is_connection_closed(error.chain());
                         let error = loach_common::error::format_chain(error.chain());
                         if closed {
@@ -680,6 +683,304 @@ async fn accept_connections(
         while connections.try_join_next().is_some() {}
     }
     Ok(())
+}
+
+/// 通过物理网卡把本地流直连到目标。
+///
+/// `pending` 是已经读取但尚未转发的字节（首包识别结果），必须先原样写入
+/// 上游，再进入普通双向转发。
+async fn forward_direct<L>(
+    local: L,
+    mut pending: Vec<u8>,
+    remote_addr: SocketAddr,
+    local_addr: SocketAddr,
+    target: &TargetAddr,
+    domain: &str,
+    direct: &DirectConnector,
+) where
+    L: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut upstream = match direct.connect(remote_addr).await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            // 命中排除列表时不允许回退到 loach-server，否则请求仍会经过
+            // 服务端，违背 exclude_domains 的语义。
+            warn!(
+                %local_addr,
+                target = %target,
+                domain = %domain,
+                %error,
+                "直连域名无法建立物理网卡连接，已关闭本地连接"
+            );
+            return;
+        }
+    };
+    debug!(
+        %local_addr,
+        target = %target,
+        domain = %domain,
+        "直连域名：通过物理网卡直接转发"
+    );
+    if !pending.is_empty() {
+        match timeout(Duration::from_secs(10), upstream.write_all(&pending)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                debug!(
+                    %local_addr,
+                    target = %target,
+                    domain = %domain,
+                    %error,
+                    "写入直连目标失败"
+                );
+                return;
+            }
+            Err(_) => {
+                debug!(
+                    %local_addr,
+                    target = %target,
+                    domain = %domain,
+                    "写入直连目标超时"
+                );
+                return;
+            }
+        }
+        pending.clear();
+    }
+    if let Err(error) = super::direct::relay(local, upstream).await {
+        let closed = loach_common::error::is_connection_closed(error.chain());
+        let error = loach_common::error::format_chain(error.chain());
+        if closed {
+            debug!(
+                %local_addr,
+                target = %target,
+                domain = %domain,
+                %error,
+                "直连转发因对端断开而结束"
+            );
+        } else {
+            warn!(
+                %local_addr,
+                target = %target,
+                domain = %domain,
+                %error,
+                "直连转发失败"
+            );
+        }
+    }
+}
+
+/// 隧道转发结果。
+enum TunnelOutcome<L> {
+    /// 已按隧道完成转发（可能包含错误）。
+    Finished(Result<()>),
+    /// 迟到首包命中排除列表，调用方应改用物理网卡直连。
+    SwitchToDirect {
+        local: L,
+        pending: Vec<u8>,
+        domain: String,
+    },
+}
+
+/// 在隧道上双向转发，同时对迟到的首包做一次排除域名识别。
+///
+/// 300ms 内没有可识别首包的连接（预连接、连接池空闲 socket 等）会先按
+/// 隧道转发；一旦首个上行数据到达并识别出命中 `exclude_domains` 的域名，
+/// 且服务端还没有返回任何数据，就丢弃隧道并把已读字节原样交给调用方改走
+/// 直连。服务端先发言的协议无法再安全切换，保持隧道转发。
+async fn relay_tunneled<L, T>(
+    local: L,
+    tunnel: Tunnel<T>,
+    target: &TargetAddr,
+    exclude_domains: &DomainPatterns,
+) -> TunnelOutcome<L>
+where
+    L: AsyncRead + AsyncWrite + Unpin,
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut tunnel_sink, mut tunnel_stream) = tunnel.into_inner().split();
+    let (mut local_read, mut local_write) = tokio::io::split(local);
+
+    let mut pending = Vec::new();
+    let mut decided = false;
+    let mut local_eof = false;
+    let mut tunnel_closed = false;
+    let mut server_spoke = false;
+    let mut buffer = vec![0u8; RELAY_BUFFER_SIZE];
+
+    let hold = tokio::time::sleep(LATE_SNIFF_HOLD);
+    tokio::pin!(hold);
+    let mut hold_armed = false;
+
+    loop {
+        if local_eof && tunnel_closed {
+            break;
+        }
+        tokio::select! {
+            next = tunnel_stream.next(), if !tunnel_closed => {
+                match next {
+                    Some(Ok(Message::Data(payload))) => {
+                        // 服务端先发言后，切换直连会破坏已经开始的协议交互。
+                        server_spoke = true;
+                        if !decided {
+                            decided = true;
+                            hold_armed = false;
+                            if !pending.is_empty() {
+                                if let Err(error) =
+                                    send_tunnel_data(&mut tunnel_sink, &pending).await
+                                {
+                                    return TunnelOutcome::Finished(Err(error));
+                                }
+                                pending.clear();
+                            }
+                        }
+                        if let Err(error) = local_write.write_all(&payload).await {
+                            return TunnelOutcome::Finished(
+                                Err(error).context("failed to write to local stream"),
+                            );
+                        }
+                    }
+                    Some(Ok(Message::Close)) => {
+                        // 与 Tunnel::relay 一致：只驱动一次 shutdown 发出 FIN。
+                        let _ = local_write.shutdown().now_or_never();
+                        tunnel_closed = true;
+                    }
+                    Some(Ok(Message::Handshake(_))) => {
+                        return TunnelOutcome::Finished(Err(anyhow::anyhow!(
+                            "unexpected handshake frame after session was established"
+                        )));
+                    }
+                    Some(Err(error)) => {
+                        return TunnelOutcome::Finished(
+                            Err(error).context("failed to decode tunnel frame"),
+                        );
+                    }
+                    None => tunnel_closed = true,
+                }
+            }
+            read = local_read.read(&mut buffer), if !local_eof => {
+                match read {
+                    Ok(0) => {
+                        local_eof = true;
+                        if !decided {
+                            decided = true;
+                            hold_armed = false;
+                            if !pending.is_empty() {
+                                if let Err(error) =
+                                    send_tunnel_data(&mut tunnel_sink, &pending).await
+                                {
+                                    return TunnelOutcome::Finished(Err(error));
+                                }
+                                pending.clear();
+                            }
+                        }
+                        if !tunnel_closed {
+                            match timeout(
+                                CLOSE_SEND_TIMEOUT,
+                                tunnel_sink.send(Message::Close),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => debug!(%target, %error, "发送 Close 帧失败"),
+                                Err(_) => debug!(%target, "发送 Close 帧超时"),
+                            }
+                        }
+                    }
+                    Ok(read) => {
+                        if decided {
+                            if let Err(error) =
+                                send_tunnel_data(&mut tunnel_sink, &buffer[..read]).await
+                            {
+                                return TunnelOutcome::Finished(Err(error));
+                            }
+                        } else {
+                            pending.extend_from_slice(&buffer[..read]);
+                            match classify(&pending) {
+                                Classify::Done(Some(domain))
+                                    if !server_spoke
+                                        && exclude_domains.matches(&domain) =>
+                                {
+                                    // 关闭 yamux stream 的写方向（发送 FIN），让
+                                    // 服务端在读取时立即得到 EOF 并放弃连接目标。
+                                    // 直接 drop 不会通知对端，服务端会一直等到
+                                    // connect_timeout。
+                                    let _ = timeout(
+                                        SWITCH_CLOSE_TIMEOUT,
+                                        tunnel_sink.close(),
+                                    )
+                                    .await;
+                                    return TunnelOutcome::SwitchToDirect {
+                                        local: local_read.unsplit(local_write),
+                                        pending,
+                                        domain,
+                                    };
+                                }
+                                Classify::Done(_) | Classify::NeedMore
+                                    if pending.len() >= MAX_SNIFF_BYTES =>
+                                {
+                                    // 首包过大或无法识别：不再延迟，按隧道转发。
+                                    decided = true;
+                                    hold_armed = false;
+                                    if let Err(error) =
+                                        send_tunnel_data(&mut tunnel_sink, &pending).await
+                                    {
+                                        return TunnelOutcome::Finished(Err(error));
+                                    }
+                                    pending.clear();
+                                }
+                                Classify::Done(_) => {
+                                    decided = true;
+                                    hold_armed = false;
+                                    if let Err(error) =
+                                        send_tunnel_data(&mut tunnel_sink, &pending).await
+                                    {
+                                        return TunnelOutcome::Finished(Err(error));
+                                    }
+                                    pending.clear();
+                                }
+                                Classify::NeedMore => {
+                                    hold.as_mut().reset(
+                                        tokio::time::Instant::now() + LATE_SNIFF_HOLD,
+                                    );
+                                    hold_armed = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        return TunnelOutcome::Finished(
+                            Err(error).context("failed to read from local stream"),
+                        );
+                    }
+                }
+            }
+            _ = &mut hold, if hold_armed => {
+                // 首包始终不完整（少见）：不再延迟转发，按未命中处理。
+                decided = true;
+                hold_armed = false;
+                if !pending.is_empty() {
+                    if let Err(error) =
+                        send_tunnel_data(&mut tunnel_sink, &pending).await
+                    {
+                        return TunnelOutcome::Finished(Err(error));
+                    }
+                    pending.clear();
+                }
+            }
+        }
+    }
+    TunnelOutcome::Finished(Ok(()))
+}
+
+/// 向隧道发送一帧数据。
+async fn send_tunnel_data<S>(sink: &mut S, payload: &[u8]) -> Result<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    sink.send(Message::Data(Bytes::copy_from_slice(payload)))
+        .await
+        .context("failed to send data through tunnel")
 }
 
 #[cfg(test)]
@@ -813,5 +1114,172 @@ cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
 
         let cache = load_dns_cache(&config, &DomainPatterns::default()).unwrap();
         assert_eq!(cache.path(), Some(path.as_path()));
+    }
+
+    use loach_common::{codec::TunnelCodec, protocol::Message};
+    use tokio_util::codec::Framed;
+
+    /// 构造一条测试用隧道，返回 (隧道, 对端服务端)。
+    async fn test_tunnel() -> (Tunnel<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+        let authenticator = Authenticator::new("secret").unwrap();
+        let target = TargetAddr::from(SocketAddr::from(([127, 0, 0, 1], 443)));
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let tunnel = Tunnel::open(client_io, target, &authenticator)
+            .await
+            .unwrap();
+        (tunnel, server_io)
+    }
+
+    /// 读取握手帧并返回带帧的服务端。
+    async fn read_handshake(
+        server_io: tokio::io::DuplexStream,
+    ) -> Framed<tokio::io::DuplexStream, TunnelCodec> {
+        let mut framed = Framed::new(server_io, TunnelCodec::new());
+        match framed.next().await.unwrap().unwrap() {
+            Message::Handshake(_) => {}
+            other => panic!("expected handshake, got {other:?}"),
+        }
+        framed
+    }
+
+    #[tokio::test]
+    async fn late_first_packet_switches_excluded_domain_to_direct() {
+        let target = TargetAddr::from(SocketAddr::from(([127, 0, 0, 1], 443)));
+        let (tunnel, server_io) = test_tunnel().await;
+        let server = tokio::spawn(async move {
+            let mut framed = read_handshake(server_io).await;
+            // 切换到直连前，客户端必须关闭隧道写方向，让服务端读到 EOF
+            // 并放弃仍在进行的目标连接。
+            match timeout(Duration::from_secs(1), framed.next()).await {
+                Ok(None) => {}
+                other => panic!("expected tunnel EOF after switching to direct, got {other:?}"),
+            }
+        });
+
+        let (mut app, local) = tokio::io::duplex(64 * 1024);
+        let domains = DomainPatterns::parse(&["*.deepseek.com".to_owned()]).unwrap();
+        let relay =
+            tokio::spawn(async move { relay_tunneled(local, tunnel, &target, &domains).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let request = b"GET / HTTP/1.1\r\nHost: api.deepseek.com\r\n\r\n";
+        app.write_all(request).await.unwrap();
+
+        match timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("relay should decide promptly")
+            .unwrap()
+        {
+            TunnelOutcome::SwitchToDirect {
+                pending, domain, ..
+            } => {
+                assert_eq!(domain, "api.deepseek.com");
+                assert_eq!(pending, request);
+            }
+            TunnelOutcome::Finished(result) => {
+                panic!("expected direct switch, relay finished with {result:?}")
+            }
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_first_traffic_stays_on_tunnel() {
+        let target = TargetAddr::from(SocketAddr::from(([127, 0, 0, 1], 443)));
+        let (tunnel, server_io) = test_tunnel().await;
+        let server = tokio::spawn(async move {
+            let mut framed = read_handshake(server_io).await;
+            framed
+                .send(Message::Data(Bytes::from_static(b"220 ready\r\n")))
+                .await
+                .unwrap();
+            while let Some(Ok(frame)) = framed.next().await {
+                match frame {
+                    Message::Data(payload) => {
+                        framed.send(Message::Data(payload)).await.unwrap();
+                    }
+                    Message::Close => {
+                        framed.send(Message::Close).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (mut app, local) = tokio::io::duplex(64 * 1024);
+        let domains = DomainPatterns::parse(&["*.deepseek.com".to_owned()]).unwrap();
+        let relay =
+            tokio::spawn(async move { relay_tunneled(local, tunnel, &target, &domains).await });
+
+        // 先收到服务端问候，确保 server_spoke 已置位。
+        let mut greeting = [0u8; 11];
+        app.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(&greeting, b"220 ready\r\n");
+
+        // 之后的请求即使命中排除域名也不能再切换。
+        let request = b"GET / HTTP/1.1\r\nHost: api.deepseek.com\r\n\r\n";
+        app.write_all(request).await.unwrap();
+        let mut echoed = vec![0u8; request.len()];
+        app.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, request);
+
+        app.shutdown().await.unwrap();
+        match timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("relay should finish")
+            .unwrap()
+        {
+            TunnelOutcome::Finished(result) => result.unwrap(),
+            TunnelOutcome::SwitchToDirect { .. } => {
+                panic!("server-first session must stay on the tunnel")
+            }
+        }
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_excluded_domain_keeps_tunnel_forwarding() {
+        let target = TargetAddr::from(SocketAddr::from(([127, 0, 0, 1], 443)));
+        let (tunnel, server_io) = test_tunnel().await;
+        let server = tokio::spawn(async move {
+            let mut framed = read_handshake(server_io).await;
+            while let Some(Ok(frame)) = framed.next().await {
+                match frame {
+                    Message::Data(payload) => {
+                        framed.send(Message::Data(payload)).await.unwrap();
+                    }
+                    Message::Close => {
+                        framed.send(Message::Close).await.unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (mut app, local) = tokio::io::duplex(64 * 1024);
+        let domains = DomainPatterns::parse(&["*.deepseek.com".to_owned()]).unwrap();
+        let relay =
+            tokio::spawn(async move { relay_tunneled(local, tunnel, &target, &domains).await });
+
+        let request = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        app.write_all(request).await.unwrap();
+        let mut echoed = vec![0u8; request.len()];
+        app.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, request);
+
+        app.shutdown().await.unwrap();
+        match timeout(Duration::from_secs(1), relay)
+            .await
+            .expect("relay should finish")
+            .unwrap()
+        {
+            TunnelOutcome::Finished(result) => result.unwrap(),
+            TunnelOutcome::SwitchToDirect { .. } => {
+                panic!("non-excluded domain must stay on the tunnel")
+            }
+        }
+        server.await.unwrap();
     }
 }

@@ -601,9 +601,45 @@ where
     };
 
     debug!(%peer, target = %handshake.target, "正在连接目标主机");
-    let upstream = session::connect_target(&handshake.target, context.connect_timeout)
-        .await
-        .with_context(|| format!("failed to establish session for {peer}"))?;
+    // 客户端握手后可能已经在发送数据；等待目标连接期间同时观察隧道，
+    // 客户端取消（例如切换到直连）时立即放弃连接目标，避免继续占用
+    // 文件描述符并误报连接超时。
+    let connect = session::connect_target(&handshake.target, context.connect_timeout);
+    tokio::pin!(connect);
+    let mut prefetched: Option<Message> = None;
+    let upstream = loop {
+        tokio::select! {
+            result = &mut connect => {
+                break result
+                    .with_context(|| format!("failed to establish session for {peer}"))?;
+            }
+            frame = framed.next(), if prefetched.is_none() => {
+                match frame {
+                    None => {
+                        debug!(
+                            %peer,
+                            target = %handshake.target,
+                            "客户端在目标连接完成前关闭了会话"
+                        );
+                        return Ok(());
+                    }
+                    Some(Ok(frame @ Message::Data(_))) | Some(Ok(frame @ Message::Close)) => {
+                        // 缓存第一帧交给 relay；如果是 Close（半关闭），仍然
+                        // 连接目标以便把目标响应转发回客户端。
+                        prefetched = Some(frame);
+                    }
+                    Some(Ok(Message::Handshake(_))) => {
+                        anyhow::bail!(
+                            "unexpected handshake frame after session was established"
+                        );
+                    }
+                    Some(Err(error)) => {
+                        return Err(error).context("failed to decode tunnel frame");
+                    }
+                }
+            }
+        }
+    };
     let upstream_local = upstream
         .local_addr()
         .map(|addr| addr.to_string())
@@ -618,7 +654,9 @@ where
 
     debug!(%peer, target = %handshake.target, "开始双向转发");
     let started = std::time::Instant::now();
-    let stats = match relay::relay(framed, upstream, context.idle_timeout).await {
+    let stats = match relay::relay_with_prefetch(framed, upstream, context.idle_timeout, prefetched)
+        .await
+    {
         Ok(stats) => stats,
         Err(error) if loach_common::error::is_connection_closed(error.chain()) => {
             // 客户端取消请求、目标主机提前关闭等都属正常结束，不算会话异常。

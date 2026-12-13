@@ -68,6 +68,11 @@ mode = "client"
 # 未设置 XDG_CACHE_HOME 时为 ~/.cache/loach/dns.toml）
 # 或 %LOCALAPPDATA%\loach\dns.toml（Windows）。
 # cache_file = "/path/to/loach-dns.toml"
+# 仅 mode = "server" 且 Linux 时生效：临时把 /etc/resolv.conf 中无法被 TUN
+# 拦截的 DNS 服务器（127.0.0.53 stub、IPv6、链路本地）移除，只保留会被
+# 路由进 TUN 的 IPv4 DNS；退出时恢复原文件。默认开启。
+# 这些地址可能让应用拿到被污染的答案（浏览器会采用最先返回的解析结果）。
+# manage_resolver = true
 
 [capture]
 # tcpdump 风格抓包过滤，只影响日志，不改变代理行为。

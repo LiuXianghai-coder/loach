@@ -85,6 +85,13 @@ pub struct DnsConfig {
     /// 缓存文件路径；缺省使用系统缓存目录。
     #[serde(default)]
     pub cache_file: Option<String>,
+    /// 是否临时接管系统 resolver 列表，仅 `mode = "server"` 且 Linux 时生效。
+    ///
+    /// systemd-resolved 的 127.0.0.53 stub 以及链路本地/IPv6 DNS 服务器不经过
+    /// TUN，可能返回被污染的答案。启用后客户端在运行期间把 `/etc/resolv.conf`
+    /// 改写为只包含会被路由进 TUN 的 IPv4 DNS 服务器，退出时恢复原内容。
+    #[serde(default = "default_manage_resolver")]
+    pub manage_resolver: bool,
 }
 
 impl Default for DnsConfig {
@@ -94,8 +101,13 @@ impl Default for DnsConfig {
             filter_aaaa: false,
             cache: default_dns_cache(),
             cache_file: None,
+            manage_resolver: default_manage_resolver(),
         }
     }
+}
+
+fn default_manage_resolver() -> bool {
+    true
 }
 
 /// TLS 传输加密配置。
@@ -462,6 +474,17 @@ filter_aaaa = false
         let config = ClientConfig::parse(&text).unwrap();
         assert_eq!(config.dns.mode, DnsMode::Server);
         assert!(config.dns.filter_aaaa);
+        assert!(config.dns.manage_resolver, "默认应接管系统 resolver");
+    }
+
+    #[test]
+    fn parses_manage_resolver() {
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\nmanage_resolver = false",
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert!(!config.dns.manage_resolver);
     }
 
     #[test]

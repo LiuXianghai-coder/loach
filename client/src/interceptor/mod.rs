@@ -16,6 +16,8 @@ mod dns;
 mod dns_cache;
 mod icmp;
 mod packet;
+#[cfg(target_os = "linux")]
+mod resolver;
 mod route;
 mod sniff;
 pub mod tproxy;

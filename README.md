@@ -282,6 +282,15 @@ filter_aaaa = true
 自己的上游 DNS 解析并把原始响应返回，应用无感知。服务端的上游可通过
 `config/server.toml` 的 `[dns] upstream` 指定，缺省读取系统 `/etc/resolv.conf`。
 
+> **Linux 系统 resolver**：`127.0.0.53`（systemd-resolved stub）、IPv6 与链路
+> 本地 DNS 服务器不会经过 TUN；浏览器通常会同时向多个 nameserver 查询并采用
+> 最先返回的结果，本地 stub 返回的污染答案可能抢先。默认
+> `dns.manage_resolver = true` 时，客户端会在运行期间临时把 `/etc/resolv.conf`
+> 中这些条目移除，只保留非回环 IPv4 DNS（没有可用项时使用 `8.8.8.8`），退出时
+> 恢复原文件。启动客户端后请重启浏览器，或清空其 DNS 缓存；系统网络重新配置
+> 后 `/etc/resolv.conf` 可能被覆盖，需要重启客户端重新接管。设置
+> `manage_resolver = false` 可关闭接管，但客户端会在检测到此类条目时输出警告。
+
 > 无论客户端应用查询的是哪个 DNS 服务器（例如 `nslookup www.google.com 8.8.8.8`），
 > `mode = "server"` 都只把查询内容经隧道送到服务端，由服务端使用 `[dns] upstream`
 > 指定的解析器重新解析，**不会**使用客户端原本查询的 DNS 服务器。因此解析结果可能

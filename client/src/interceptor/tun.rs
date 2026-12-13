@@ -174,6 +174,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     // 解析排除域名模式；实际匹配发生在 HTTP 请求/TLS ClientHello 中。
     let exclude_domains = Arc::new(config.route.normalized_exclude_domains()?);
+    // dns.mode = "server" 时先接管系统 resolver：移除 127.0.0.53 stub 与
+    // IPv6/链路本地 DNS，避免应用绕过 TUN 拿到污染答案；退出时恢复。
+    #[cfg(target_os = "linux")]
+    let _resolver = super::resolver::SystemResolverGuard::install(config);
     let installed = install_routes(config, &device_name, &server_ips);
     let ipv6_ready = installed.ipv6_ready;
     let direct_resolver = Arc::new(super::dns::DirectResolver::new(installed.dns_upstreams));

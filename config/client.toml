@@ -25,6 +25,14 @@ connections = 4
 # 每条连接允许的最大并发 stream 数，范围 1-256
 max_streams = 256
 
+[tls]
+# 启用 TLS 传输加密；服务端必须同时启用。
+# enabled = true
+# 服务端证书（PEM），从服务端复制；客户端固定信任该证书。
+# server_cert = "config/server.crt"
+# TLS SNI；证书固定校验不依赖该名字。
+# server_name = "loach"
+
 [route]
 # 需要走代理的网段
 # IPv6 建议使用全球单播与 ULA；不要直接写 ::/0，以免把链路本地和组播路由进 TUN。

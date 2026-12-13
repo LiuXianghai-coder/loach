@@ -33,6 +33,8 @@ pub struct ClientConfig {
     #[serde(default)]
     pub mux: MuxConfig,
     #[serde(default)]
+    pub tls: TlsConfig,
+    #[serde(default)]
     pub capture: CaptureConfig,
 }
 
@@ -90,6 +92,31 @@ impl Default for DnsConfig {
             filter_aaaa: false,
             cache: default_dns_cache(),
             cache_file: None,
+        }
+    }
+}
+
+/// TLS 传输加密配置。
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// 是否启用 TLS 传输加密。服务端与客户端必须同时启用。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 服务端证书（PEM）。启用时必填；客户端固定信任该证书。
+    #[serde(default)]
+    pub server_cert: Option<String>,
+    /// TLS SNI，默认 `loach`。证书固定校验本身不依赖该名字。
+    #[serde(default = "default_tls_server_name")]
+    pub server_name: String,
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_cert: None,
+            server_name: default_tls_server_name(),
         }
     }
 }
@@ -276,12 +303,24 @@ impl ClientConfig {
                 self.mux.max_streams
             );
         }
+        if self.tls.enabled {
+            match self.tls.server_cert.as_deref() {
+                Some(path) if !path.trim().is_empty() => {}
+                _ => bail!("tls.server_cert must be set when tls.enabled = true"),
+            }
+            loach_common::tls::parse_server_name(&self.tls.server_name)
+                .context("invalid tls.server_name")?;
+        }
         Ok(())
     }
 }
 
 fn default_mux_connections() -> usize {
     DEFAULT_MUX_CONNECTIONS
+}
+
+fn default_tls_server_name() -> String {
+    "loach".to_owned()
 }
 
 fn default_dns_cache() -> bool {
@@ -543,6 +582,40 @@ address = "10.88.0.1/24"
             assert!(
                 ClientConfig::parse(&text).is_err(),
                 "`{ipv6_address}` should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_tls_options() {
+        let text = format!(
+            "{SAMPLE}\n[tls]\nenabled = true\nserver_cert = \"config/server.crt\"\nserver_name = \"loach.test\"\n"
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert!(config.tls.enabled);
+        assert_eq!(config.tls.server_cert.as_deref(), Some("config/server.crt"));
+        assert_eq!(config.tls.server_name, "loach.test");
+    }
+
+    #[test]
+    fn applies_tls_defaults() {
+        let config = ClientConfig::parse(SAMPLE).unwrap();
+        assert!(!config.tls.enabled);
+        assert_eq!(config.tls.server_cert, None);
+        assert_eq!(config.tls.server_name, "loach");
+    }
+
+    #[test]
+    fn rejects_invalid_tls_options() {
+        for body in [
+            "enabled = true",
+            "enabled = true\nserver_cert = \"  \"",
+            "enabled = true\nserver_cert = \"config/server.crt\"\nserver_name = \"bad name\"",
+        ] {
+            let text = format!("{SAMPLE}\n[tls]\n{body}\n");
+            assert!(
+                ClientConfig::parse(&text).is_err(),
+                "`{body}` should be rejected"
             );
         }
     }

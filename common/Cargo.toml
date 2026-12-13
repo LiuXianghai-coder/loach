@@ -5,9 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 bytes.workspace = true
 futures-io.workspace = true
 hmac.workspace = true
+pem.workspace = true
+rustls.workspace = true
 sha2.workspace = true
 socket2.workspace = true
 subtle.workspace = true
@@ -19,3 +22,5 @@ yamux.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true

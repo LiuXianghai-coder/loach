@@ -59,7 +59,7 @@ loach/
 | 流量拦截 (L3)  | tun + smoltcp（或 netstack-lwip）        | tun 负责读写虚拟网卡 IP 包；smoltcp 将原始 IP 包转换为标准 TCP 流 |
 | 流量拦截 (L4)  | socket2、nix                             | 在 Linux 下调用底层系统接口获取 SO_ORIGINAL_DST 原始目标地址 |
 | 多路复用       | yamux                                    | 在少量长 TCP 连接上复用所有代理会话，减少握手、fd 与 TIME_WAIT |
-| 传输加密       | tokio-rustls（可选）                     | 为公网传输提供 TLS 加密（尚未实现）                          |
+| 传输加密       | rustls / tokio-rustls                    | 每条 mux 连接一条 TLS 会话；客户端固定信任服务端证书         |
 | 配置与日志     | serde、toml、tracing、tracing-subscriber | 解析 TOML 配置文件，输出高性能结构化异步日志                 |
 | 错误处理       | anyhow（应用层）、thiserror（库层）      | 简化异步任务中的错误传播与协议解析异常定义                   |
 
@@ -159,6 +159,53 @@ max_sessions = 1024
 - 服务端 `handshake_window_secs`（默认 60 秒）是允许的双向时钟偏移，
   `replay_cache_max_entries`（默认 1048576）限制重放缓存大小；缓存满且没有
   过期条目时会拒绝新握手（fail closed），避免内存无界增长。
+
+# TLS 传输加密
+默认隧道是明文 TCP；启用 `[tls]` 后，客户端与服务端之间的每条 mux TCP 连接
+都会先完成 TLS 握手，再发送 `LOACH` 前言与 yamux 帧。TLS 覆盖握手 token、代理
+目标地址和全部代理流量，防止被动窃听与中间人篡改。
+
+客户端使用**证书固定**（pinning）而不是 CA/域名校验：只需把服务端证书（PEM）
+复制给客户端，客户端只信任这一张证书。证书可以自签名，CN/SAN 不需要匹配服务端
+地址；轮换证书时必须同步更新所有客户端。
+
+在服务端生成自签名证书：
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  -nodes -days 3650 -subj "/CN=loach" -addext "subjectAltName=DNS:loach" \
+  -keyout config/server.key -out config/server.crt
+chmod 600 config/server.key
+```
+
+服务端配置：
+
+```toml
+# server.toml
+[tls]
+enabled = true
+cert = "config/server.crt"
+key = "config/server.key"
+```
+
+客户端配置（`server.crt` 从服务端复制；私钥只保留在服务端）：
+
+```toml
+# client.toml
+[tls]
+enabled = true
+server_cert = "config/server.crt"
+# TLS SNI；证书固定校验不依赖该名字
+server_name = "loach"
+```
+
+- 服务端与客户端必须同时启用 TLS。服务端启用后，明文客户端会在 TLS 握手阶段
+  被拒绝；反之明文服务端也无法被启用 TLS 的客户端连接。
+- TLS 只负责传输加密和服务端身份；客户端身份仍由隧道握手的 HMAC token 校验，
+  时间戳/nonce 重放保护继续生效。
+- 固定证书的校验不检查有效期和域名：只要私钥安全，证书可以长期使用。更换证书
+  后需要同步更新客户端配置并重启两端。
+- 客户端如果收到与服务端配置不同的证书（中间人替换），会拒绝握手。
 
 # UDP 代理
 TUN 上的 UDP 数据报（QUIC、游戏、普通 DNS 等）按「源地址、源端口、目标地址、
@@ -445,5 +492,5 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] Windows 自动路由（PowerShell `NetRoute`，含服务端与 DNS 排除）
 - [ ] macOS 自动路由
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
-- [ ] TLS 传输加密（yamux 之上的单连接 TLS）
+- [x] TLS 传输加密（每条 mux 连接一条 TLS 会话，yamux 运行在 TLS 内；客户端固定服务端证书）
 - [x] 握手 token 加入时间戳 / nonce 防重放

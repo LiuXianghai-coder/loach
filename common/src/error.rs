@@ -160,6 +160,13 @@ mod tests {
     struct Outer(#[source] std::io::Error);
 
     #[test]
+    fn detects_disconnect_in_nested_error_chain() {
+        let outer = Outer(std::io::Error::from(ErrorKind::UnexpectedEof));
+        let error = anyhow::Error::new(outer);
+        assert!(is_connection_closed(error.chain()));
+    }
+
+    #[test]
     fn formats_full_error_chain() {
         let outer = Outer(std::io::Error::new(ErrorKind::ConnectionRefused, "refused"));
 

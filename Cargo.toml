@@ -17,6 +17,8 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 hmac = "0.12"
 netstack-smoltcp = "0.2.5"
+pem = "4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 socket2 = "0.6"
@@ -24,6 +26,7 @@ subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "rt", "compat"] }
 tun = { version = "0.8", features = ["async"] }
 toml = "1"

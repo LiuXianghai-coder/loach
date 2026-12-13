@@ -8,14 +8,14 @@
 
 use std::{
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use loach_common::{crypto::Authenticator, protocol::TargetAddr};
+use loach_common::{crypto::Authenticator, protocol::TargetAddr, tls::ClientTls};
 use netstack_smoltcp::{StackBuilder, TcpListener};
 use tokio::{sync::mpsc, task::JoinSet};
 use tracing::{debug, info, trace, warn};
@@ -74,17 +74,21 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         debug!(filter = %expression, "抓包过滤规则已启用");
     }
     let mut capture = super::capture::Capture::new(capture_filter, config.capture.per_packet);
+    let tls = client_tls(config)?;
 
     // 服务端地址解析与能力探测必须在创建 TUN、安装路由之前完成：
     // 此时 DNS 查询与到服务端的连接都走物理网络。
     let server_addrs = resolve_server(&config.server.address).await?;
-    let server_ipv6 = match crate::mux::probe_capabilities(&server_addrs).await {
+    let server_ipv6 = match crate::mux::probe_capabilities(&server_addrs, tls.as_ref()).await {
         Some(capabilities) => {
             debug!(ipv6 = capabilities.ipv6(), "服务端能力探测完成");
             capabilities.ipv6()
         }
         None => {
-            warn!("无法探测服务端能力（连接失败或服务端版本过旧），按支持 IPv6 处理");
+            warn!(
+                "无法探测服务端能力（连接失败、TLS 配置不匹配或服务端版本过旧），\
+                 按支持 IPv6 处理"
+            );
             true
         }
     };
@@ -190,6 +194,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         server_addrs,
         authenticator,
         MuxOptions::new(config.mux.connections, config.mux.max_streams),
+        tls,
     ));
 
     // netstack 输出与 ICMP 回复共用同一个 TUN 写入通道。
@@ -416,6 +421,22 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     info!(server = %config.server.address, "流量拦截已启动");
     accept_connections(tcp_listener, pool).await
+}
+
+/// 根据配置加载客户端 TLS 参数；未启用时返回 `None`。
+fn client_tls(config: &ClientConfig) -> Result<Option<ClientTls>> {
+    if !config.tls.enabled {
+        return Ok(None);
+    }
+    let cert = config
+        .tls
+        .server_cert
+        .as_deref()
+        .context("tls.server_cert is required when tls.enabled = true")?;
+    let tls = ClientTls::load(Path::new(cert), &config.tls.server_name)
+        .context("failed to initialize TLS")?;
+    info!(cert = %cert, "TLS 传输加密已启用");
+    Ok(Some(tls))
 }
 
 /// 服务端没有 IPv6 出口时，关闭客户端的 IPv6 TUN 地址与路由。

@@ -674,6 +674,7 @@ mod tests {
             vec![server_addr],
             loach_common::crypto::Authenticator::new("secret").unwrap(),
             crate::mux::MuxOptions::new(1, 8),
+            None,
         ));
         let (tun_tx, mut tun_rx) = tokio::sync::mpsc::unbounded_channel();
         let forwarder = UdpForwarder::new(pool, tun_tx, 1500);
@@ -706,6 +707,7 @@ mod tests {
             Vec::new(),
             loach_common::crypto::Authenticator::new("secret").unwrap(),
             crate::mux::MuxOptions::new(1, 1),
+            None,
         ));
         let (tun_tx, _tun_rx) = tokio::sync::mpsc::unbounded_channel();
         let forwarder = UdpForwarder::new(pool, tun_tx, 1500);

@@ -29,6 +29,13 @@ use yamux::{Config, Connection, ConnectionError, Mode};
 
 use crate::protocol::PROTOCOL_VERSION;
 
+/// 隧道底层的异步字节流：明文 TCP 或 TLS。
+///
+/// 客户端与服务端都可能持有 `TcpStream` 或 `TlsStream<TcpStream>`，用这个
+/// trait 对象在运行期统一类型。
+pub trait TunnelIo: TokioAsyncRead + TokioAsyncWrite + Unpin + Send {}
+impl<T> TunnelIo for T where T: TokioAsyncRead + TokioAsyncWrite + Unpin + Send {}
+
 /// 多路复用前言魔数。
 pub const MUX_MAGIC: [u8; 5] = *b"LOACH";
 

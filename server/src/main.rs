@@ -5,7 +5,7 @@ use std::{
     future::Future,
     io::ErrorKind,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process,
     sync::{Arc, Once},
     time::Duration,
@@ -18,7 +18,7 @@ use loach_common::{
     codec::TunnelCodec,
     crypto::Authenticator,
     mux::{
-        MUX_PREFACE_LENGTH, MuxCapabilities, MuxServer, PrefaceError, decode_preface,
+        MUX_PREFACE_LENGTH, MuxCapabilities, MuxServer, PrefaceError, TunnelIo, decode_preface,
         encode_server_preface,
     },
     protocol::{
@@ -35,6 +35,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use tokio_rustls::TlsAcceptor;
 use tokio_util::{
     codec::Framed,
     compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
@@ -100,6 +101,7 @@ async fn run(config: ServerConfig) -> Result<()> {
     } else {
         MuxCapabilities::none()
     };
+    let tls = server_tls(&config)?;
 
     let context = SessionContext {
         authenticator,
@@ -113,6 +115,7 @@ async fn run(config: ServerConfig) -> Result<()> {
             Duration::from_secs(config.server.handshake_window_secs),
             config.server.replay_cache_max_entries,
         )),
+        tls,
     };
     serve(
         listener,
@@ -127,6 +130,27 @@ async fn run(config: ServerConfig) -> Result<()> {
 ///
 /// 只做路由查询（UDP connect 不会发送数据），启动开销很小；如果内核没有
 /// IPv6 地址或默认路由，会返回 `ENETUNREACH`。
+/// 根据配置构建 TLS acceptor；未启用时返回 `None`。
+fn server_tls(config: &ServerConfig) -> Result<Option<TlsAcceptor>> {
+    if !config.tls.enabled {
+        return Ok(None);
+    }
+    let cert = config
+        .tls
+        .cert
+        .as_deref()
+        .context("tls.cert is required when tls.enabled = true")?;
+    let key = config
+        .tls
+        .key
+        .as_deref()
+        .context("tls.key is required when tls.enabled = true")?;
+    let tls = loach_common::tls::server_config(Path::new(cert), Path::new(key))
+        .context("failed to initialize TLS")?;
+    info!(cert = %cert, "TLS 传输加密已启用");
+    Ok(Some(TlsAcceptor::from(tls)))
+}
+
 async fn detect_ipv6_egress() -> bool {
     const PROBE: &str = "[2001:4860:4860::8888]:53";
     let Ok(socket) = tokio::net::UdpSocket::bind("[::]:0").await else {
@@ -153,6 +177,8 @@ struct SessionContext {
     capabilities: MuxCapabilities,
     /// 所有 stream 共享的握手重放缓存。
     replay: Arc<session::ReplayGuard>,
+    /// TLS 传输加密；`None` 表示明文传输。
+    tls: Option<TlsAcceptor>,
 }
 
 impl SessionContext {
@@ -331,11 +357,14 @@ fn log_non_tunnel(peer: SocketAddr, reason: &str) {
 ///
 /// 返回 `Ok(false)` 表示这条 TCP 连接不是当前版本的 Loach 客户端（端口
 /// 扫描、HTTP/TLS 误连、旧版客户端），调用方直接关闭即可。
-async fn read_preface(
-    socket: &mut TcpStream,
+async fn read_preface<T>(
+    socket: &mut T,
     peer: SocketAddr,
     connect_timeout: Duration,
-) -> Result<bool> {
+) -> Result<bool>
+where
+    T: AsyncRead + Unpin,
+{
     let mut preface = [0u8; MUX_PREFACE_LENGTH];
     match timeout(connect_timeout, socket.read_exact(&mut preface)).await {
         Ok(Ok(_)) => {}
@@ -389,12 +418,32 @@ fn is_disconnect(error: &std::io::Error) -> bool {
 }
 
 async fn handle_connection(
-    mut socket: TcpStream,
+    socket: TcpStream,
     peer: SocketAddr,
     context: SessionContext,
 ) -> Result<()> {
     loach_common::mux::configure_tcp_stream(&socket)
         .context("failed to configure tunnel socket")?;
+
+    // TLS 握手先于 Loach 前言；未启用 TLS 时保持原有的明文传输。
+    let mut socket: Box<dyn TunnelIo> = match &context.tls {
+        Some(acceptor) => match timeout(context.connect_timeout, acceptor.accept(socket)).await {
+            Ok(Ok(stream)) => Box::new(stream),
+            Ok(Err(error)) => {
+                debug!(%peer, %error, "TLS 握手失败，连接已关闭");
+                return Ok(());
+            }
+            Err(_) => {
+                debug!(
+                    %peer,
+                    timeout_secs = context.connect_timeout.as_secs(),
+                    "等待 TLS 握手超时，关闭连接"
+                );
+                return Ok(());
+            }
+        },
+        None => Box::new(socket),
+    };
 
     if !read_preface(&mut socket, peer, context.connect_timeout).await? {
         return Ok(());
@@ -441,7 +490,15 @@ async fn handle_connection(
                         });
                     }
                     Some(Err(error)) => {
-                        debug!(%peer, %error, "mux 连接异常结束");
+                        // 对端直接断开（包括 TLS 客户端未发送 close_notify）属于
+                        // 正常结束；只有真正的协议/IO 错误才按异常记录。
+                        let error = anyhow::Error::new(error);
+                        if loach_common::error::is_connection_closed(error.chain()) {
+                            debug!(%peer, "mux 连接由对端关闭");
+                        } else {
+                            let error = loach_common::error::format_chain(error.chain());
+                            debug!(%peer, %error, "mux 连接异常结束");
+                        }
                         break;
                     }
                     None => {
@@ -678,7 +735,34 @@ mod tests {
             max_streams: 8,
             capabilities: MuxCapabilities::none().with_ipv6(),
             replay: Arc::new(session::ReplayGuard::new(Duration::from_secs(60), 1024)),
+            tls: None,
         }
+    }
+
+    const TEST_CERT: &str = include_str!("../../testdata/tls/server.crt");
+    const TEST_KEY: &str = include_str!("../../testdata/tls/server.key");
+
+    /// 写入测试证书并构造服务端 acceptor 与客户端固定信任配置。
+    fn tls_fixtures() -> (TlsAcceptor, loach_common::tls::ClientTls) {
+        let directory = tempfile::tempdir().unwrap();
+        let cert = directory.path().join("server.crt");
+        let key = directory.path().join("server.key");
+        std::fs::write(&cert, TEST_CERT).unwrap();
+        std::fs::write(&key, TEST_KEY).unwrap();
+        let acceptor = TlsAcceptor::from(loach_common::tls::server_config(&cert, &key).unwrap());
+        let client = loach_common::tls::ClientTls::load(&cert, "loach").unwrap();
+        (acceptor, client)
+    }
+
+    async fn mux_client_tls(
+        server_addr: SocketAddr,
+        tls: &loach_common::tls::ClientTls,
+    ) -> MuxClient {
+        let socket = TcpStream::connect(server_addr).await.unwrap();
+        loach_common::mux::configure_tcp_stream(&socket).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(tls.config());
+        let socket = connector.connect(tls.server_name(), socket).await.unwrap();
+        MuxClient::connect(socket, 8).await.unwrap()
     }
 
     /// 构造一个时间戳新鲜、nonce 唯一的已签名握手。
@@ -953,6 +1037,62 @@ mod tests {
 
         drop(tunnel);
         drop(client);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn serves_streams_over_tls() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let echo = tokio::spawn(echo_connections(upstream, 1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let authenticator = Arc::new(Authenticator::new("secret").unwrap());
+        let (acceptor, client_tls) = tls_fixtures();
+        let mut context = test_context(Arc::clone(&authenticator), 8);
+        context.tls = Some(acceptor);
+        let server = tokio::spawn(serve(listener, context, 4, std::future::pending::<()>()));
+
+        let client = mux_client_tls(server_addr, &client_tls).await;
+        let target = TargetAddr::from(upstream_addr);
+        let mut stream = open_stream(&client, target, &authenticator).await;
+
+        stream
+            .send(Message::Data(Bytes::from_static(b"tls")))
+            .await
+            .unwrap();
+        assert_eq!(&expect_data(&mut stream).await[..], b"tls");
+
+        stream.send(Message::Close).await.unwrap();
+        expect_close(&mut stream).await;
+
+        echo.abort();
+        drop(client);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn rejects_plaintext_client_when_tls_is_enabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let authenticator = Arc::new(Authenticator::new("secret").unwrap());
+        let (acceptor, _client_tls) = tls_fixtures();
+        let mut context = test_context(authenticator, 8);
+        context.tls = Some(acceptor);
+        let server = tokio::spawn(serve(listener, context, 4, std::future::pending::<()>()));
+
+        // 明文客户端发送 Loach 前言后，TLS 服务端会拒绝握手；客户端不能
+        // 建立 mux 连接（读取服务端前言失败或超时）。
+        let socket = TcpStream::connect(server_addr).await.unwrap();
+        let result = timeout(Duration::from_secs(6), MuxClient::connect(socket, 8)).await;
+        assert!(
+            !matches!(result, Ok(Ok(_))),
+            "plaintext client must not establish a mux connection"
+        );
+
         server.abort();
         let _ = server.await;
     }

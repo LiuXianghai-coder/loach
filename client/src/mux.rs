@@ -21,9 +21,10 @@ use loach_common::{
     crypto::Authenticator,
     mux::{
         MAX_MUX_CONNECTIONS, MAX_MUX_STREAMS, MUX_SERVER_PREFACE_LENGTH, MuxCapabilities,
-        MuxClient, MuxStream, decode_server_preface, encode_preface,
+        MuxClient, MuxStream, TunnelIo, decode_server_preface, encode_preface,
     },
     protocol::TargetAddr,
+    tls::ClientTls,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -31,6 +32,7 @@ use tokio::{
     sync::{Mutex, Notify},
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 use tracing::debug;
 
@@ -42,6 +44,9 @@ const SERVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PREFACE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 打开 stream 失败后的重试次数（例如恰好遇到连接关闭）。
 const MAX_OPEN_ATTEMPTS: usize = 2;
+
+/// 已建立（可能经 TLS 加密）的隧道传输流。
+type TunnelStream = Box<dyn TunnelIo>;
 
 /// 连接池配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +74,7 @@ pub struct MuxPool {
     server_addrs: Vec<SocketAddr>,
     authenticator: Authenticator,
     options: MuxOptions,
+    tls: Option<ClientTls>,
     state: Mutex<PoolState>,
     notify: Arc<Notify>,
 }
@@ -79,11 +85,13 @@ impl MuxPool {
         server_addrs: Vec<SocketAddr>,
         authenticator: Authenticator,
         options: MuxOptions,
+        tls: Option<ClientTls>,
     ) -> Self {
         Self {
             server_addrs,
             authenticator,
             options,
+            tls,
             state: Mutex::new(PoolState::default()),
             notify: Arc::new(Notify::new()),
         }
@@ -179,6 +187,7 @@ impl MuxPool {
         let stream = connect_server(&self.server_addrs).await?;
         loach_common::mux::configure_tcp_stream(&stream)
             .context("failed to configure tunnel socket")?;
+        let stream = wrap_tls(stream, self.tls.as_ref()).await?;
         let client = MuxClient::connect(stream, self.options.max_streams)
             .await
             .context("failed to initialize mux connection")?;
@@ -279,11 +288,23 @@ impl AsyncWrite for PooledStream {
 ///
 /// 必须在安装 TUN 路由之前调用，此时连接走物理网络。任一服务端地址
 /// 成功返回能力即可；全部失败时返回 `None`。
-pub async fn probe_capabilities(server_addrs: &[SocketAddr]) -> Option<MuxCapabilities> {
+pub async fn probe_capabilities(
+    server_addrs: &[SocketAddr],
+    tls: Option<&ClientTls>,
+) -> Option<MuxCapabilities> {
     for addr in server_addrs {
-        let Ok(Ok(mut stream)) = timeout(SERVER_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
-        else {
+        let Ok(Ok(stream)) = timeout(SERVER_CONNECT_TIMEOUT, TcpStream::connect(addr)).await else {
             continue;
+        };
+        if loach_common::mux::configure_tcp_stream(&stream).is_err() {
+            continue;
+        }
+        let mut stream = match wrap_tls(stream, tls).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                debug!(%addr, %error, "TLS 握手失败，尝试下一个服务端地址");
+                continue;
+            }
         };
         if stream.write_all(&encode_preface()).await.is_err() {
             continue;
@@ -302,6 +323,22 @@ pub async fn probe_capabilities(server_addrs: &[SocketAddr]) -> Option<MuxCapabi
         }
     }
     None
+}
+
+/// 按配置在 TCP 连接上完成 TLS 握手。
+async fn wrap_tls(stream: TcpStream, tls: Option<&ClientTls>) -> Result<TunnelStream> {
+    let Some(tls) = tls else {
+        return Ok(Box::new(stream));
+    };
+    let connector = TlsConnector::from(tls.config());
+    let stream = timeout(
+        SERVER_CONNECT_TIMEOUT,
+        connector.connect(tls.server_name(), stream),
+    )
+    .await
+    .context("timed out during TLS handshake with server")?
+    .context("TLS handshake with server failed")?;
+    Ok(Box::new(stream))
 }
 
 async fn connect_server(server_addrs: &[SocketAddr]) -> Result<TcpStream> {
@@ -359,6 +396,7 @@ mod tests {
             Vec::new(),
             Authenticator::new("secret").unwrap(),
             MuxOptions::new(3, 8),
+            None,
         );
         assert_eq!(pool.capacity(), 24);
     }
@@ -390,6 +428,42 @@ mod tests {
         socket.flush().await.unwrap();
     }
 
+    fn tls_fixtures() -> (tokio_rustls::TlsAcceptor, loach_common::tls::ClientTls) {
+        let directory = tempfile::tempdir().unwrap();
+        let cert = directory.path().join("server.crt");
+        let key = directory.path().join("server.key");
+        std::fs::write(&cert, include_str!("../../testdata/tls/server.crt")).unwrap();
+        std::fs::write(&key, include_str!("../../testdata/tls/server.key")).unwrap();
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(loach_common::tls::server_config(&cert, &key).unwrap());
+        let client = loach_common::tls::ClientTls::load(&cert, "loach").unwrap();
+        (acceptor, client)
+    }
+
+    #[tokio::test]
+    async fn probes_server_capabilities_over_tls() {
+        let (acceptor, client_tls) = tls_fixtures();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = acceptor.accept(socket).await.unwrap();
+            let mut preface = [0u8; MUX_PREFACE_LENGTH];
+            socket.read_exact(&mut preface).await.unwrap();
+            socket
+                .write_all(&encode_server_preface(MuxCapabilities::none().with_ipv6()))
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+        });
+
+        let capabilities = probe_capabilities(&[server_addr], Some(&client_tls))
+            .await
+            .unwrap();
+        assert!(capabilities.ipv6());
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn probes_server_capabilities() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -401,7 +475,7 @@ mod tests {
             send_server_preface(&mut socket).await;
         });
 
-        let capabilities = probe_capabilities(&[server_addr]).await.unwrap();
+        let capabilities = probe_capabilities(&[server_addr], None).await.unwrap();
         assert!(capabilities.ipv6());
         server.await.unwrap();
     }
@@ -450,6 +524,7 @@ mod tests {
             vec![server_addr],
             Authenticator::new("secret").unwrap(),
             MuxOptions::new(4, 8),
+            None,
         );
         let target: TargetAddr = "example.com:80".parse().unwrap();
         let first = pool.connect(target.clone()).await.unwrap();
@@ -508,6 +583,7 @@ mod tests {
             vec![server_addr],
             Authenticator::new("secret").unwrap(),
             MuxOptions::new(4, 8),
+            None,
         );
         let tunnel = pool
             .connect("example.com:80".parse().unwrap())
@@ -550,6 +626,7 @@ mod tests {
             vec![server_addr],
             Authenticator::new("secret").unwrap(),
             MuxOptions::new(1, 1),
+            None,
         ));
         let target: TargetAddr = "example.com:80".parse().unwrap();
         let first = pool.connect(target.clone()).await.unwrap();

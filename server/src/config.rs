@@ -41,6 +41,23 @@ pub struct ServerConfig {
     pub timeout: TimeoutConfig,
     #[serde(default)]
     pub dns: DnsConfig,
+    #[serde(default)]
+    pub tls: TlsConfig,
+}
+
+/// TLS 传输加密配置。
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// 是否启用 TLS 传输加密。客户端必须同时启用。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 服务端证书链（PEM）。
+    #[serde(default)]
+    pub cert: Option<String>,
+    /// 服务端私钥（PEM，未加密）。
+    #[serde(default)]
+    pub key: Option<String>,
 }
 
 /// 服务端 DNS 解析配置。
@@ -197,6 +214,24 @@ impl ServerConfig {
         if let Some(upstream) = &self.dns.upstream {
             parse_upstream(upstream)?;
         }
+        if self.tls.enabled {
+            if self
+                .tls
+                .cert
+                .as_deref()
+                .is_none_or(|path| path.trim().is_empty())
+            {
+                bail!("tls.cert must be set when tls.enabled = true");
+            }
+            if self
+                .tls
+                .key
+                .as_deref()
+                .is_none_or(|path| path.trim().is_empty())
+            {
+                bail!("tls.key must be set when tls.enabled = true");
+            }
+        }
         Ok(())
     }
 }
@@ -262,6 +297,9 @@ upstream = "1.1.1.1:53"
             config.server.replay_cache_max_entries,
             DEFAULT_REPLAY_CACHE_MAX_ENTRIES
         );
+        assert!(!config.tls.enabled);
+        assert_eq!(config.tls.cert, None);
+        assert_eq!(config.tls.key, None);
         assert_eq!(config.timeout.connect_secs, 5);
         assert_eq!(config.timeout.idle_secs, 120);
         assert_eq!(
@@ -375,6 +413,34 @@ upstream = "1.1.1.1:53"
             assert!(
                 error.to_string().contains(expected),
                 "`{field} = {value}` should be rejected with `{expected}`"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_tls_options() {
+        let text = format!(
+            "{SAMPLE}\n[tls]\nenabled = true\ncert = \"config/server.crt\"\nkey = \"config/server.key\"\n"
+        );
+        let config = ServerConfig::parse(&text).unwrap();
+        assert!(config.tls.enabled);
+        assert_eq!(config.tls.cert.as_deref(), Some("config/server.crt"));
+        assert_eq!(config.tls.key.as_deref(), Some("config/server.key"));
+    }
+
+    #[test]
+    fn rejects_invalid_tls_options() {
+        for body in [
+            "enabled = true",
+            "enabled = true\ncert = \"config/server.crt\"",
+            "enabled = true\nkey = \"config/server.key\"",
+            "enabled = true\ncert = \"  \"\nkey = \"config/server.key\"",
+            "enabled = true\ncert = \"config/server.crt\"\nkey = \"  \"",
+        ] {
+            let text = format!("{SAMPLE}\n[tls]\n{body}\n");
+            assert!(
+                ServerConfig::parse(&text).is_err(),
+                "`{body}` should be rejected"
             );
         }
     }

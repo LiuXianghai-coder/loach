@@ -33,3 +33,10 @@ idle_secs = 300
 # 客户端选择由服务端解析 DNS 时使用的上游服务器（ip:port 或 ip）。
 # 不配置时读取系统 /etc/resolv.conf 中的第一个 DNS 服务器。
 # upstream = "1.1.1.1:53"
+
+[tls]
+# 启用 TLS 传输加密；客户端必须同时启用。
+# enabled = true
+# 服务端证书链（PEM）与私钥（PEM，未加密）。私钥权限建议设为 600。
+# cert = "config/server.crt"
+# key = "config/server.key"

@@ -17,13 +17,15 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use loach_common::{crypto::Authenticator, protocol::TargetAddr, tls::ClientTls};
 use netstack_smoltcp::{StackBuilder, TcpListener};
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinSet, time::timeout};
 use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
-use super::dns::DirectDomains;
+use super::direct::DirectConnector;
 use super::dns_cache::{DnsCache, default_cache_path};
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
+use super::sniff::{PrefixedStream, sniff_initial};
+use crate::domain::DomainPatterns;
 use crate::{
     config::{ClientConfig, DnsMode, parse_cidr},
     mux::{MuxOptions, MuxPool},
@@ -31,6 +33,12 @@ use crate::{
 
 /// TCP 在 IP 头中的协议号。
 const TCP_PROTOCOL: u8 = 6;
+
+/// 识别首个 HTTP 请求/TLS ClientHello 的最长等待时间。
+///
+/// HTTP/HTTPS 客户端在连接建立后立即发送请求；只有服务端先发言的协议
+/// （如 SMTP/IMAP）需要等满这个时间再按隧道转发。
+const SNIFF_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// 用户态协议栈每条 TCP 连接的单向窗口（字节）。
 ///
@@ -138,23 +146,23 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     let tun_mtu = device.mtu().unwrap_or(config.tun.mtu);
     info!(device = %device_name, mtu = tun_mtu, "TUN 设备已创建");
 
-    // 必须在安装 TUN 路由之前解析直连域名，否则系统解析器会把查询送进 TUN。
-    let direct_domains =
-        super::dns::DirectDomains::resolve(&config.route.normalized_exclude_domains()?).await;
-    let direct_addrs = direct_domains.addresses();
-    if !direct_addrs.is_empty() {
-        info!(
-            domains = ?config.route.exclude_domains,
-            addresses = direct_addrs.len(),
-            "直连域名已在本地解析"
-        );
-    }
-    let installed = install_routes(config, &device_name, &server_ips, &direct_addrs);
+    // 解析排除域名模式；实际匹配发生在 HTTP 请求/TLS ClientHello 中。
+    let exclude_domains = Arc::new(config.route.normalized_exclude_domains()?);
+    let installed = install_routes(config, &device_name, &server_ips);
     let ipv6_ready = installed.ipv6_ready;
     let direct_resolver = Arc::new(super::dns::DirectResolver::new(installed.dns_upstreams));
-    let direct_routes = installed.direct;
+    let direct = Arc::new(DirectConnector::new(
+        &installed.direct_devices,
+        &server_addrs,
+    ));
+    if !exclude_domains.is_empty() && !direct.is_available() {
+        warn!(
+            "route.exclude_domains 已配置，但当前平台/物理路由无法建立直连；\
+             命中的连接将被拒绝（不经过 loach-server）"
+        );
+    }
     let _routes = installed.guard;
-    let cache = load_dns_cache(config, &direct_domains);
+    let cache = load_dns_cache(config, &exclude_domains);
     if let Some(cache) = &cache {
         if let Some(path) = cache.path() {
             info!(path = %path.display(), "服务端 DNS 缓存已启用");
@@ -232,10 +240,8 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
             );
         }
     }
-    let direct_domains = Arc::new(direct_domains);
-    let forward_direct = Arc::clone(&direct_domains);
+    let forward_domains = Arc::clone(&exclude_domains);
     let forward_resolver = Arc::clone(&direct_resolver);
-    let forward_routes = direct_routes.clone();
     let forward_cache = cache.clone();
     let forward_pool = Arc::clone(&pool);
     let forward_tun_tx = tun_tx.clone();
@@ -312,15 +318,13 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
                             );
                             let pool = Arc::clone(&forward_pool);
                             let tun_tx = forward_tun_tx.clone();
-                            let direct = Arc::clone(&forward_direct);
+                            let domains = Arc::clone(&forward_domains);
                             let resolver = Arc::clone(&forward_resolver);
-                            let routes = forward_routes.clone();
                             let cache = forward_cache.clone();
                             tokio::spawn(async move {
                                 let direct_access = super::dns::DirectAccess {
-                                    domains: &direct,
+                                    domains: &domains,
                                     resolver: &resolver,
-                                    routes: &routes,
                                 };
                                 if let Err(error) = super::dns::forward(
                                     query,
@@ -420,7 +424,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     });
 
     info!(server = %config.server.address, "流量拦截已启动");
-    accept_connections(tcp_listener, pool).await
+    accept_connections(tcp_listener, pool, exclude_domains, direct).await
 }
 
 /// 根据配置加载客户端 TLS 参数；未启用时返回 `None`。
@@ -460,9 +464,13 @@ fn ipv6_proxying_enabled(config: &ClientConfig, ipv6_ready: bool) -> bool {
 
 /// 加载服务端 DNS 缓存；仅 `dns.mode = "server"` 且开启缓存时使用。
 ///
-/// 直连域名的本地解析结果优先：加载后删除所有与 `route.exclude_domains`
-/// 匹配的缓存项，避免历史服务端地址覆盖本地结果。
-fn load_dns_cache(config: &ClientConfig, direct_domains: &DirectDomains) -> Option<Arc<DnsCache>> {
+/// 直连域名始终走物理网卡解析，不读也不写缓存。加载后还会删除所有与
+/// `route.exclude_domains` 匹配的旧缓存项，避免历史服务端地址（可能被污染
+/// 或不可直连）残留。
+fn load_dns_cache(
+    config: &ClientConfig,
+    exclude_domains: &DomainPatterns,
+) -> Option<Arc<DnsCache>> {
     if !config.dns.cache || config.dns.mode != DnsMode::Server {
         return None;
     }
@@ -473,7 +481,7 @@ fn load_dns_cache(config: &ClientConfig, direct_domains: &DirectDomains) -> Opti
         .map(PathBuf::from)
         .unwrap_or_else(default_cache_path);
     let cache = DnsCache::load(Some(path));
-    cache.remove_matching(|name| direct_domains.matches(name));
+    cache.remove_matching(|name| exclude_domains.matches(name));
     Some(Arc::new(cache))
 }
 
@@ -528,26 +536,125 @@ async fn resolve_server(address: &str) -> Result<Vec<SocketAddr>> {
     Ok(unique)
 }
 
-async fn accept_connections(mut tcp_listener: TcpListener, pool: Arc<MuxPool>) -> Result<()> {
+async fn accept_connections(
+    mut tcp_listener: TcpListener,
+    pool: Arc<MuxPool>,
+    exclude_domains: Arc<DomainPatterns>,
+    direct: Arc<DirectConnector>,
+) -> Result<()> {
     // 与连接池容量一致：池已满时让 acceptor 等待，而不是为每个新连接
     // 无限创建转发任务（每个任务还会持有用户态协议栈的 socket 缓冲）。
     let limit = Arc::new(tokio::sync::Semaphore::new(pool.capacity()));
     let mut connections = JoinSet::new();
-    while let Some((stream, local_addr, remote_addr)) = tcp_listener.next().await {
+    while let Some((mut stream, local_addr, remote_addr)) = tcp_listener.next().await {
         let Ok(permit) = Arc::clone(&limit).acquire_owned().await else {
             break;
         };
         let target = TargetAddr::from(remote_addr);
-        debug!(%local_addr, target = %target, "准备打开 mux stream");
         debug!(%local_addr, target = %target, "拦截到 TCP 连接");
 
         let pool = Arc::clone(&pool);
+        let exclude_domains = Arc::clone(&exclude_domains);
+        let direct = Arc::clone(&direct);
         connections.spawn(async move {
             let _permit = permit;
+
+            // 只对 HTTP/HTTPS 等浏览器协议做域名识别；非 HTTP/TLS 的
+            // 首包会立即返回，不会等待超时。
+            let sniffed = sniff_initial(&mut stream, SNIFF_TIMEOUT).await;
+            let domain = sniffed.domain.clone();
+            let excluded = domain
+                .as_deref()
+                .is_some_and(|name| exclude_domains.matches(name));
+            if let Some(name) = &domain {
+                debug!(
+                    %local_addr,
+                    target = %target,
+                    %name,
+                    direct = excluded,
+                    "应用层域名识别完成"
+                );
+            }
+
+            if excluded {
+                let name = domain.as_deref().unwrap_or("-");
+                let mut upstream = match direct.connect(remote_addr).await {
+                    Ok(upstream) => upstream,
+                    Err(error) => {
+                        // 命中排除列表时不允许回退到 loach-server，否则
+                        // 请求仍会经过服务端，违背 exclude_domains 的语义。
+                        warn!(
+                            %local_addr,
+                            target = %target,
+                            domain = %name,
+                            %error,
+                            "直连域名无法建立物理网卡连接，已关闭本地连接"
+                        );
+                        return;
+                    }
+                };
+                debug!(
+                    %local_addr,
+                    target = %target,
+                    domain = %name,
+                    "直连域名：通过物理网卡直接转发"
+                );
+                if !sniffed.prefix.is_empty() {
+                    match timeout(Duration::from_secs(10), upstream.write_all(&sniffed.prefix))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            debug!(
+                                %local_addr,
+                                target = %target,
+                                domain = %name,
+                                %error,
+                                "写入直连目标失败"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(
+                                %local_addr,
+                                target = %target,
+                                domain = %name,
+                                "写入直连目标超时"
+                            );
+                            return;
+                        }
+                    }
+                }
+                if let Err(error) = super::direct::relay(stream, upstream).await {
+                    let closed = loach_common::error::is_connection_closed(error.chain());
+                    let error = loach_common::error::format_chain(error.chain());
+                    if closed {
+                        debug!(
+                            %local_addr,
+                            target = %target,
+                            domain = %name,
+                            %error,
+                            "直连转发因对端断开而结束"
+                        );
+                    } else {
+                        warn!(
+                            %local_addr,
+                            target = %target,
+                            domain = %name,
+                            %error,
+                            "直连转发失败"
+                        );
+                    }
+                }
+                return;
+            }
+
+            // 未命中排除列表：把已读取的首包拼回本地流，交给隧道转发。
+            let local = PrefixedStream::new(sniffed.prefix, stream);
             match pool.connect(target.clone()).await {
                 Ok(tunnel) => {
                     debug!(%local_addr, target = %target, "mux stream 已建立，开始双向转发");
-                    if let Err(error) = tunnel.relay(stream).await {
+                    if let Err(error) = tunnel.relay(local).await {
                         let closed = loach_common::error::is_connection_closed(error.chain());
                         let error = loach_common::error::format_chain(error.chain());
                         if closed {
@@ -635,7 +742,7 @@ exclude = ["127.0.0.0/8"]
     #[test]
     fn skips_dns_cache_in_client_mode() {
         // 默认配置是 client 模式；即使 cache 默认开启也不应创建缓存。
-        assert!(load_dns_cache(&sample_config(), &DirectDomains::default()).is_none());
+        assert!(load_dns_cache(&sample_config(), &DomainPatterns::default()).is_none());
     }
 
     #[test]
@@ -643,7 +750,7 @@ exclude = ["127.0.0.0/8"]
         let mut config = sample_config();
         config.dns.mode = DnsMode::Server;
         config.dns.cache = false;
-        assert!(load_dns_cache(&config, &DirectDomains::default()).is_none());
+        assert!(load_dns_cache(&config, &DomainPatterns::default()).is_none());
     }
 
     #[test]
@@ -704,7 +811,7 @@ cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
         config.dns.mode = DnsMode::Server;
         config.dns.cache_file = Some(path.display().to_string());
 
-        let cache = load_dns_cache(&config, &DirectDomains::default()).unwrap();
+        let cache = load_dns_cache(&config, &DomainPatterns::default()).unwrap();
         assert_eq!(cache.path(), Some(path.as_path()));
     }
 }

@@ -40,11 +40,12 @@ max_streams = 256
 cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
 # 不经过代理的网段（会自动添加绕过 TUN 的更具体路由）
 exclude = ["127.0.0.0/8"]
-# 不经过代理的域名：启动时在本地解析，解析出的地址会添加绕过 TUN 的主机路由，
-# 直接从物理网卡访问；dns.mode = "server" 时，子域名还会在查询时通过物理网卡
-# 直接向本地 DNS 解析，并为结果添加直连路由。启动解析结果最多复用 5 分钟，
-# 之后与子域名一样在查询时重新解析，避免地址漂移后仍然使用旧地址。
-# 子域名自动包含在内（"example.com" 同时匹配 "www.example.com"），可写 "*.example.com"。
+# 不经过代理的域名。客户端在 HTTP Host/URL 或 TLS SNI 中识别实际访问的域名：
+#   example.com      只匹配自身
+#   *.example.com    匹配子域名（不匹配 example.com 本身）
+# 命中后从物理网卡直接连接目标，不经过 loach-server；仅覆盖能识别域名的
+# HTTP/HTTPS TCP 连接（QUIC/HTTP3、ECH、ICMP 等仍走代理）。
+# dns.mode = "server" 时这些域名只通过物理网卡本地解析，不读写服务端 DNS 缓存。
 # exclude_domains = ["example.com", "*.corp.internal"]
 
 [dns]
@@ -59,6 +60,7 @@ mode = "client"
 # filter_aaaa = true
 # 仅 mode = "server" 时生效：缓存服务端解析出的 A/AAAA 结果。
 # 缓存遵守 DNS 应答中的 TTL，命中时客户端直接应答，不再经过隧道。
+# route.exclude_domains 命中的域名不使用缓存（只走物理网卡本地解析）。
 # cache = true
 # 缓存文件路径；缺省为 $XDG_CACHE_HOME/loach/dns.toml（Linux，
 # 未设置 XDG_CACHE_HOME 时为 ~/.cache/loach/dns.toml）

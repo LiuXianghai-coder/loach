@@ -11,11 +11,13 @@ use anyhow::Result;
 use crate::config::ClientConfig;
 
 mod capture;
+mod direct;
 mod dns;
 mod dns_cache;
 mod icmp;
 mod packet;
 mod route;
+mod sniff;
 pub mod tproxy;
 pub mod tun;
 mod udp;

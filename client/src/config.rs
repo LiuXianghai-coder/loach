@@ -9,6 +9,8 @@ use serde::Deserialize;
 use std::fmt::{Display, Formatter};
 use std::{fs, net::IpAddr, path::Path, str::FromStr};
 
+use crate::domain::DomainPatterns;
+
 /// TUN 网卡允许的最小 MTU（IPv6 要求）。
 pub const MIN_TUN_MTU: u16 = 1280;
 
@@ -217,25 +219,20 @@ pub struct RouteConfig {
     pub exclude: Vec<String>,
     /// 不经过代理的域名。
     ///
-    /// 客户端在安装 TUN 路由前用系统解析器解析这些域名，并为解析出的地址
-    /// 添加指向物理网卡的主机路由。`dns.mode = "server"` 时，子域名会在
-    /// DNS 查询时通过物理网卡直接向本地 DNS 解析，并为结果添加直连路由。
-    /// 子域名同样会被排除。
+    /// 客户端在 HTTP 请求/TLS ClientHello 中识别实际访问的域名，命中后
+    /// 直接从物理网卡连接目标，不经过 `loach-server`。`example.com` 只匹配
+    /// 自身，`*.example.com` 匹配其子域名（不匹配 `example.com` 本身）。
     #[serde(default)]
     pub exclude_domains: Vec<String>,
 }
 
 impl RouteConfig {
-    /// 返回规范化后的直连域名（小写、去除尾部点与通配前缀、去重）。
-    pub(crate) fn normalized_exclude_domains(&self) -> Result<Vec<String>> {
-        let mut domains: Vec<String> = Vec::new();
-        for domain in &self.exclude_domains {
-            let normalized = normalize_domain(domain)?;
-            if !domains.contains(&normalized) {
-                domains.push(normalized);
-            }
-        }
-        Ok(domains)
+    /// 解析并校验 `exclude_domains` 的通配符模式。
+    ///
+    /// `example.com` 只匹配自身；`*.example.com` 匹配子域名但不匹配
+    /// `example.com` 本身。
+    pub(crate) fn normalized_exclude_domains(&self) -> Result<DomainPatterns> {
+        DomainPatterns::parse(&self.exclude_domains)
     }
 }
 
@@ -356,10 +353,10 @@ pub(crate) fn parse_cidr(value: &str) -> Result<(IpAddr, u8)> {
     Ok((address, prefix))
 }
 
-/// 规范化配置中的域名：去除空白、尾部点与 `*.` 通配前缀，并转为小写。
+/// 规范化抓包过滤中的域名：去除空白、尾部点与 `*.` 通配前缀，并转为小写。
 ///
-/// 匹配时同时覆盖该域名及其子域名，因此 `*.example.com` 与
-/// `example.com` 等价。
+/// 抓包过滤的 `domain` 条件匹配该域名及其子域名；`route.exclude_domains`
+/// 使用 [`DomainPatterns`] 的精确/通配语义，不调用本函数。
 pub(crate) fn normalize_domain(value: &str) -> Result<String> {
     let domain = value.trim();
     let domain = domain.strip_prefix("*.").unwrap_or(domain);
@@ -491,9 +488,17 @@ exclude_domains = ["Example.COM", "*.corp.internal", "example.com."]"#,
             config.route.exclude_domains,
             ["Example.COM", "*.corp.internal", "example.com."]
         );
-        assert_eq!(
-            config.route.normalized_exclude_domains().unwrap(),
-            ["example.com", "corp.internal"]
+        let domains = config.route.normalized_exclude_domains().unwrap();
+        assert!(domains.matches("example.com"));
+        assert!(domains.matches("EXAMPLE.COM."));
+        assert!(
+            !domains.matches("www.example.com"),
+            "精确模式不应匹配子域名"
+        );
+        assert!(domains.matches("api.corp.internal"));
+        assert!(
+            !domains.matches("corp.internal"),
+            "*.corp.internal 不应匹配 apex"
         );
     }
 

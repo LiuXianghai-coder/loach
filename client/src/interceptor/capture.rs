@@ -27,6 +27,7 @@ use tokio::time::timeout;
 use tracing::warn;
 
 use super::dns_cache::DnsCache;
+use super::sniff::{http_host, normalize_domain_name, tls_server_name};
 use crate::config::{normalize_domain, parse_cidr};
 
 /// 流级元数据的缓存时间。
@@ -861,113 +862,6 @@ fn is_http_payload(payload: &[u8]) -> bool {
         b"TRACE ",
     ];
     payload.starts_with(b"HTTP/") || METHODS.iter().any(|method| payload.starts_with(method))
-}
-
-fn http_host(payload: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(payload).ok()?;
-    if !is_http_request_text(text) {
-        return None;
-    }
-    for line in text.split("\r\n").skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.eq_ignore_ascii_case("host") {
-            return Some(normalize_host(value.trim()));
-        }
-    }
-    None
-}
-
-fn is_http_request_text(text: &str) -> bool {
-    const METHODS: [&str; 9] = [
-        "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "CONNECT ", "TRACE ",
-    ];
-    text.starts_with("HTTP/") || METHODS.iter().any(|method| text.starts_with(method))
-}
-
-/// 去掉 Host 中的端口与 IPv6 方括号。
-fn normalize_host(value: &str) -> String {
-    let value = if let Some(stripped) = value.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or(stripped)
-    } else if let Some((host, port)) = value.rsplit_once(':') {
-        if port.chars().all(|character| character.is_ascii_digit()) {
-            host
-        } else {
-            value
-        }
-    } else {
-        value
-    };
-    normalize_domain_name(value)
-}
-
-fn normalize_domain_name(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// 从 TLS ClientHello 中提取 SNI。
-fn tls_server_name(payload: &[u8]) -> Option<String> {
-    if payload.len() < 5 || payload[0] != 0x16 || payload[1] != 0x03 {
-        return None;
-    }
-    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
-    let record = payload.get(5..5 + record_len)?;
-    if record.first().copied()? != 0x01 {
-        return None;
-    }
-    let hello_len = read_u24(record.get(1..4)?)?;
-    let hello = record.get(4..4 + hello_len)?;
-
-    let mut offset = 34; // version(2) + random(32)
-    let session_len = usize::from(*hello.get(offset)?);
-    offset += 1 + session_len;
-    let cipher_len = usize::from(read_u16(hello.get(offset..offset + 2)?)?);
-    offset += 2 + cipher_len;
-    let compression_len = usize::from(*hello.get(offset)?);
-    offset += 1 + compression_len;
-    let extensions_len = usize::from(read_u16(hello.get(offset..offset + 2)?)?);
-    offset += 2;
-    let extensions = hello.get(offset..offset + extensions_len)?;
-
-    let mut index = 0;
-    while index + 4 <= extensions.len() {
-        let extension_type = u16::from_be_bytes([extensions[index], extensions[index + 1]]);
-        let extension_len = usize::from(u16::from_be_bytes([
-            extensions[index + 2],
-            extensions[index + 3],
-        ]));
-        let data = extensions.get(index + 4..index + 4 + extension_len)?;
-        if extension_type == 0 {
-            let list_len = usize::from(read_u16(data.get(0..2)?)?);
-            let list = data.get(2..2 + list_len)?;
-            let mut entry = 0;
-            while entry + 3 <= list.len() {
-                let name_type = list[entry];
-                let name_len = usize::from(u16::from_be_bytes([list[entry + 1], list[entry + 2]]));
-                let name = list.get(entry + 3..entry + 3 + name_len)?;
-                if name_type == 0 {
-                    let name = std::str::from_utf8(name).ok()?;
-                    return Some(normalize_domain_name(name));
-                }
-                entry += 3 + name_len;
-            }
-        }
-        index += 4 + extension_len;
-    }
-    None
-}
-
-fn read_u16(bytes: &[u8]) -> Option<u16> {
-    Some(u16::from_be_bytes(<[u8; 2]>::try_from(bytes).ok()?))
-}
-
-fn read_u24(bytes: &[u8]) -> Option<usize> {
-    let bytes: [u8; 3] = bytes.try_into().ok()?;
-    Some((usize::from(bytes[0]) << 16) | (usize::from(bytes[1]) << 8) | usize::from(bytes[2]))
 }
 
 fn domain_matches(name: &str, domain: &str) -> bool {

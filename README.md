@@ -230,31 +230,35 @@ cidrs = ["0.0.0.0/0"]
 exclude_domains = ["corp.internal", "*.example.com"]
 ```
 
-启动时客户端会在安装 TUN 路由**之前**用系统解析器在本地解析这些域名，并为解析
-出的每个地址添加一条指向物理网卡的主机路由（`/32` 或 `/128`）。因此发往这些
-地址的 TCP、UDP 与 ICMP 流量都直接从原有网卡发出，不进入 TUN，也不会到达
-`loach-server`。
+客户端不再按解析出的 IP 绕过 TUN，而是在每条 TCP 连接的首个应用层请求中
+识别实际访问的域名：
 
-- 域名匹配包含子域名：`example.com` 同时匹配 `www.example.com`；
-  `*.example.com` 与 `example.com` 等价；域名不区分大小写，也忽略末尾的点。
-- 启动时只能预知配置域名本身的地址。`dns.mode = "server"` 时，客户端会拦截
-  针对直连域名的 DNS 查询：与配置完全同名的查询在启动后 5 分钟内使用启动时的
-  本地解析结果应答，超过 5 分钟后与子域名一样在查询时重新解析；子域名在查询时
-  把原始 DNS 报文通过物理网卡（Linux `SO_BINDTODEVICE`）直接发给本地 DNS
-  解析器，并立即为解析出的地址添加绕过 TUN 的主机路由。
-  因此 `ping swasnext.console.aliyun.com` 这类子域名也能从物理网卡直连，
-  不会到达 `loach-server`。本地直连解析不可用或失败时，会改为经服务端解析，
-  但同样会为结果添加直连路由。`filter_aaaa = true` 仍然优先于该行为。
-- 运行期添加的直连路由以 `proto 66` 标记，退出时删除；异常退出留下的路由
-  会在下次启动时按协议号清理。
-- `dns.mode = "client"` 时 DNS 查询绕过 TUN，客户端看不到应用的实时解析结果，
-  因此只有启动时解析出的地址会被排除；`*.example.com` 的子域名若解析到其他
-  地址，仍会经过代理。需要按子域名动态直连时请使用 `dns.mode = "server"`，
-  或把地址写入 `route.exclude`。
-- 若域名在运行期间切换到新地址（例如 CDN 轮换），`dns.mode = "server"` 下新
-  解析结果会自动添加直连路由；`dns.mode = "client"` 下需要重启客户端。
-- 自动路由目前仅支持 Linux 与 Windows；macOS 需要手动为这些地址添加绕过 TUN
-  的路由。
+- HTTP/1.x：请求行中的绝对 URL、`CONNECT host:port`，或完整请求头里的 `Host`；
+- HTTPS：TLS ClientHello 的 SNI。
+
+命中 `exclude_domains` 的连接会从物理网卡直接连接原目标（Linux 使用
+`SO_BINDTODEVICE`，Windows/macOS 绑定服务端对应的物理源地址尽力而为），
+不经过 `loach-server`；未命中或无法识别的连接照常走隧道。首包识别最多等待
+300ms：HTTP/HTTPS 客户端通常会立即发送请求，服务端先发言的协议（如 SMTP/
+IMAP）会多等这段时间。
+
+- 匹配语义：`example.com` 只匹配自身；`*.example.com` 匹配其子域名（至少
+  多一级标签），**不匹配** `example.com` 本身。大小写不敏感，忽略末尾的点。
+- `dns.mode = "server"` 时，命中 `exclude_domains` 的 DNS 查询只通过物理网卡
+  向本地 DNS 解析，不读也不写服务端 DNS 缓存；本地解析失败时返回 `SERVFAIL`，
+  而不是回退到服务端，避免被污染的服务端答案被用于直连。`dns.mode = "client"`
+  时由系统解析器正常解析。
+- 本地解析依赖系统配置中至少一个非回环 DNS 服务器（例如路由器或公共 DNS）。
+  如果 `/etc/resolv.conf` 只有 `127.0.0.53` 这类本机 stub，物理网卡直连解析
+  不可用，这些域名会返回 `SERVFAIL`；请改用 `dns.mode = "client"` 或配置一个
+  外部 DNS。客户端无法判断本地 DNS 本身是否被污染，建议使用可信解析器。
+- 只覆盖能识别域名的 HTTP/HTTPS TCP 连接。QUIC/HTTP3、ECH（加密 SNI）、ICMP
+  以及非 HTTP/TLS 协议没有可用的域名信息，仍会经过 `loach-server`；需要按 IP
+  直连的流量请写入 `route.exclude`。
+- 直连依赖物理网卡/源地址信息；无法建立直连时，命中的连接会被拒绝，不会静默
+  回退到代理。Linux 使用物理网卡名；Windows/macOS 使用物理源地址尽力而为。
+- 每次 DNS 查询都会重新走本地解析，域名切换到新地址（例如 CDN 轮换）后无需
+  重启客户端。
 
 # DNS 解析位置
 默认由客户端本地解析 DNS（查询绕过 TUN、直接走物理网络）。如果希望应用拿到的
@@ -313,8 +317,9 @@ IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」�
 - 缓存遵守 DNS 应答中的 TTL（单条最长 24 小时），只缓存 `NOERROR` 的单问题
   A/AAAA 应答；HTTPS/SVCB、TXT 等记录类型仍原样转发，不参与缓存。
 - 缓存键为 `(域名, A/AAAA)`，域名不区分大小写并忽略末尾的点。
-- `route.exclude_domains` 中的直连域名始终优先：启动时本地解析结果会删除并
-  覆盖同名的服务端缓存，保证这些域名拿到的是物理网络可达的地址。
+- `route.exclude_domains` 中的域名不参与缓存：服务端模式下这些查询只通过
+  物理网卡上的本地 DNS 解析，既不读取也不写入服务端缓存；本地解析失败时
+  返回 `SERVFAIL`，避免 DNS 污染。
 - 缓存文件缺省位于 `$XDG_CACHE_HOME/loach/dns.toml`（未设置时为
   `~/.cache/loach/dns.toml`），Windows 下位于 `%LOCALAPPDATA%\loach\dns.toml`。
   最多保留 4096 条，超出后淘汰最早过期的条目。可用 `[dns] cache_file` 指定其他
@@ -344,8 +349,9 @@ IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」�
   请同时配置 `tun.ipv6_address` 和 IPv6 网段。
 - 能力探测在安装 TUN 路由之前用物理网络完成。若探测失败（服务端不可达或版本
   过旧），客户端按「服务端支持 IPv6」处理并输出警告。
-- 服务端地址、`route.exclude` 与 `route.exclude_domains` 中的 IPv6 地址都会
-  自动安装绕过 TUN 的路由（Linux/Windows）；macOS 仍需手动配置。
+- 服务端地址与 `route.exclude` 中的 IPv6 地址会自动安装绕过 TUN 的路由
+  （Linux/Windows）；macOS 仍需手动配置。`route.exclude_domains` 按应用层
+  域名匹配，不再为 IPv6 地址安装绕过路由。
 
 如果 `route.cidrs` 包含 IPv6 网段但没有配置可用的 `tun.ipv6_address`，客户端会
 跳过 IPv6 TUN 路由并输出 debug 日志，避免把 IPv6 流量送进没有地址的 TUN。
@@ -482,7 +488,8 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [x] UDP 数据报代理（QUIC 等，含会话表与空闲回收）
 - [x] DNS 解析位置可选（客户端本地 / 服务端解析）
 - [x] 服务端 DNS 模式下的 AAAA 过滤（可选；IPv6 代理已支持，通常不需要开启）
-- [x] 服务端 DNS 结果本地缓存（TTL、文件持久化、直连域名优先）
+- [x] 服务端 DNS 结果本地缓存（TTL、文件持久化；直连域名绕过缓存）
+- [x] 按域名直连（HTTP Host/URL、TLS SNI 应用层识别；命中后从物理网卡直连，不按 IP 绕过 TUN）
 - [x] tcpdump 风格抓包过滤（域名/应用协议/Linux 进程归属）
 - [x] IPv6 代理（`tun.ipv6_address` + IPv6 TUN 路由，TCP/UDP/DNS/ICMP 全链路）
 - [x] 服务端 IPv6 能力协商；服务端无 IPv6 出口时客户端自动过滤 AAAA 并跳过 IPv6 TUN

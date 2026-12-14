@@ -23,7 +23,10 @@ use crate::mux::MuxPool;
 use super::dns_cache::DnsCache;
 
 /// 等待服务端 DNS 响应的超时时间。
-const DNS_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// 高延迟/丢包链路下 TCP 重传可能让响应晚到数秒；与 glibc 默认的两次 5 秒
+/// 尝试大致对齐，避免过早放弃服务端仍在返回的应答。
+const DNS_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// 查询时直接向单个上游 DNS 解析直连域名的超时时间。
 ///
 /// 本地 DNS 抖动或链路拥塞时 1s 级的超时会导致直连域名偶发 SERVFAIL，

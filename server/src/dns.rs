@@ -28,10 +28,10 @@ const MAX_DNS_MESSAGE: usize = 4096;
 /// 单个上游的一次查询超时。
 ///
 /// 正常情况下解析器在几百毫秒内返回；较短的超时便于在丢包或上游不可达时
-/// 快速回退到下一个上游/重试。客户端等待响应的超时是 5 秒。
-const UPSTREAM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1500);
-/// 所有上游尝试的总预算，需小于客户端的 5 秒等待时间。
-const UPSTREAM_TOTAL_TIMEOUT: Duration = Duration::from_millis(4500);
+/// 快速回退到下一个上游/重试。客户端等待响应的超时是 10 秒。
+const UPSTREAM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2500);
+/// 所有上游尝试的总预算，需小于客户端的 10 秒等待时间。
+const UPSTREAM_TOTAL_TIMEOUT: Duration = Duration::from_millis(8000);
 /// 单次查询最多尝试次数，避免上游立即返回错误时在预算内产生查询风暴。
 const MAX_UPSTREAM_ATTEMPTS: usize = 6;
 

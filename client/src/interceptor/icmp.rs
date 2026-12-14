@@ -20,7 +20,11 @@ use super::packet::ones_complement_sum;
 use crate::mux::MuxPool;
 
 /// 等待服务端 ICMP 回复的超时时间。
-const ICMP_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// 隧道可能经过高延迟/丢包的跨境链路，TCP 重传会放大往返时间；服务端的
+/// echo 超时是 connect_timeout（默认 10 秒），这里与 `ping` 默认的等待
+/// 时间保持一致，避免过早丢弃仍在途的回复。
+const ICMP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// ICMP 头长度。
 const ICMP_HEADER_LEN: usize = 8;
 

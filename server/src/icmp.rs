@@ -28,6 +28,17 @@ const ICMP_HEADER_LEN: usize = 8;
 /// 单个 ICMP 报文的最大长度，避免异常负载。
 const MAX_ICMP_MESSAGE: usize = 1500;
 
+/// 检查当前进程是否具备创建 ICMP datagram socket 的权限。
+///
+/// 服务端通常以普通用户运行；如果既没有 CAP_NET_RAW，也没有把用户/组加入
+/// `net.ipv4.ping_group_range`，所有隧道 ICMP 请求都会失败。启动时提前检查
+/// 可以让这个问题在日志中一目了然。
+pub fn check_available() -> Result<()> {
+    Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))
+        .map(|_| ())
+        .context("无法创建 ICMP socket（需要 root/CAP_NET_RAW，或放开 net.ipv4.ping_group_range）")
+}
+
 /// 处理一条 ICMP 隧道：读取一个 Echo Request，转发给目标并返回 Echo Reply。
 ///
 /// 目标不可达时只记 debug 日志并关闭隧道，让客户端表现为 ping 超时，

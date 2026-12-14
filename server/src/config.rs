@@ -66,22 +66,51 @@ pub struct TlsConfig {
 pub struct DnsConfig {
     /// 上游 DNS 服务器，格式为 `ip:port` 或 `ip`（默认端口 53）。
     ///
-    /// 不配置时读取系统 `/etc/resolv.conf` 中的第一个地址。
+    /// 不配置时依次使用系统 `/etc/resolv.conf` 中所有可用的地址作为回退。
     #[serde(default)]
     pub upstream: Option<String>,
 }
 
 impl DnsConfig {
-    /// 解析实际使用的上游 DNS 地址。
-    pub fn upstream_addr(&self) -> Result<Option<SocketAddr>> {
+    /// 解析实际使用的上游 DNS 地址列表（按优先级排序）。
+    ///
+    /// 未显式配置时使用系统解析器列表，跳过未指定地址、IPv6 链路本地地址，
+    /// 以及服务端没有 IPv6 出口时的 IPv6 地址。查询失败时会依次回退到下一个
+    /// 地址，避免单个抖动/不可达的解析器导致所有 DNS 查询失败。
+    pub fn upstream_addrs(&self, ipv6_egress: bool) -> Result<Vec<SocketAddr>> {
         match &self.upstream {
-            Some(value) => Ok(Some(parse_upstream(value)?)),
-            None => Ok(loach_common::dns::system_nameservers()
-                .into_iter()
-                .next()
-                .map(|ip| SocketAddr::new(ip, 53))),
+            Some(value) => Ok(vec![parse_upstream(value)?]),
+            None => Ok(usable_upstreams(
+                loach_common::dns::system_nameservers(),
+                ipv6_egress,
+            )),
         }
     }
+}
+
+/// 从系统解析器列表中筛选可直接使用的地址。
+fn usable_upstreams(
+    servers: impl IntoIterator<Item = IpAddr>,
+    ipv6_egress: bool,
+) -> Vec<SocketAddr> {
+    let mut result: Vec<SocketAddr> = Vec::new();
+    for ip in servers {
+        if ip.is_unspecified() {
+            continue;
+        }
+        if let IpAddr::V6(v6) = ip {
+            // 链路本地地址需要 scope id，SocketAddr 无法表达；没有 IPv6
+            // 出口时全局 IPv6 地址也不可用。
+            if !ipv6_egress || v6.is_unicast_link_local() {
+                continue;
+            }
+        }
+        let addr = SocketAddr::new(ip, 53);
+        if !result.contains(&addr) {
+            result.push(addr);
+        }
+    }
+    result
 }
 
 fn parse_upstream(value: &str) -> Result<SocketAddr> {
@@ -303,8 +332,34 @@ upstream = "1.1.1.1:53"
         assert_eq!(config.timeout.connect_secs, 5);
         assert_eq!(config.timeout.idle_secs, 120);
         assert_eq!(
-            config.dns.upstream_addr().unwrap(),
-            Some(SocketAddr::from(([1, 1, 1, 1], 53)))
+            config.dns.upstream_addrs(true).unwrap(),
+            vec![SocketAddr::from(([1, 1, 1, 1], 53))]
+        );
+    }
+
+    #[test]
+    fn filters_unusable_system_upstreams() {
+        let servers: Vec<IpAddr> = vec![
+            "127.0.0.53".parse().unwrap(),
+            "192.168.1.1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+        ];
+        assert_eq!(
+            usable_upstreams(servers.clone(), false),
+            vec![
+                SocketAddr::from(([127, 0, 0, 53], 53)),
+                SocketAddr::from(([192, 168, 1, 1], 53)),
+            ]
+        );
+        assert_eq!(
+            usable_upstreams(servers, true),
+            vec![
+                SocketAddr::from(([127, 0, 0, 53], 53)),
+                SocketAddr::from(([192, 168, 1, 1], 53)),
+                SocketAddr::from(([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 53)),
+            ]
         );
     }
 

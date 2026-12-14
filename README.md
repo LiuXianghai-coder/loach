@@ -280,7 +280,9 @@ filter_aaaa = true
 
 开启后，客户端会拦截发往 DNS 服务器的 UDP 查询，经隧道交给服务端；服务端使用
 自己的上游 DNS 解析并把原始响应返回，应用无感知。服务端的上游可通过
-`config/server.toml` 的 `[dns] upstream` 指定，缺省读取系统 `/etc/resolv.conf`。
+`config/server.toml` 的 `[dns] upstream` 指定，缺省使用系统 resolv.conf 中所有
+可用地址作为回退：单次查询 1.5 秒超时会重试或切换到下一个上游，总预算 4.5 秒
+（小于客户端 5 秒的等待时间），避免某个解析器丢包/不可达时所有查询失败。
 
 > **Linux 系统 resolver**：`127.0.0.53`（systemd-resolved stub）、IPv6 与链路
 > 本地 DNS 服务器不会经过 TUN；浏览器通常会同时向多个 nameserver 查询并采用

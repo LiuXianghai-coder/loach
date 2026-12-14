@@ -91,11 +91,24 @@ async fn run(config: ServerConfig) -> Result<()> {
     let authenticator = Arc::new(
         Authenticator::new(config.server.token.as_bytes()).context("invalid server token")?,
     );
-    let dns_upstream = config.dns.upstream_addr()?;
-    debug!(?dns_upstream, "服务端 DNS 上游解析器");
-
     let ipv6 = detect_ipv6_egress().await;
+    let dns_upstream = config.dns.upstream_addrs(ipv6)?;
+    if dns_upstream.is_empty() {
+        warn!(
+            "没有可用的 DNS 上游解析器（请设置 [dns] upstream 或检查系统 /etc/resolv.conf）；\
+             客户端 dns.mode = \"server\" 的解析请求将失败"
+        );
+    } else {
+        info!(?dns_upstream, "服务端 DNS 上游解析器");
+    }
+
     info!(ipv6, "服务端出站能力检测完成");
+    if let Err(error) = icmp::check_available() {
+        warn!(
+            %error,
+            "ICMP 转发不可用，经隧道的 ping 会一直超时；请以 root 运行服务端，或把运行用户/组加入 net.ipv4.ping_group_range"
+        );
+    }
     let capabilities = if ipv6 {
         MuxCapabilities::none().with_ipv6()
     } else {
@@ -168,7 +181,7 @@ struct SessionContext {
     authenticator: Arc<Authenticator>,
     connect_timeout: Duration,
     idle_timeout: Duration,
-    dns_upstream: Option<SocketAddr>,
+    dns_upstream: Vec<SocketAddr>,
     /// 全局上游会话上限；每条 stream 连接目标前获取一个槽位。
     limiter: Arc<Semaphore>,
     /// 每条 mux 连接允许的最大 stream 数。
@@ -569,7 +582,7 @@ where
                 return Ok(());
             };
             debug!(%peer, "DNS 会话已建立");
-            return dns::handle(framed, context.dns_upstream, context.connect_timeout)
+            return dns::handle(framed, &context.dns_upstream, context.connect_timeout)
                 .await
                 .with_context(|| format!("dns session failed for {peer}"));
         }
@@ -768,7 +781,7 @@ mod tests {
             authenticator,
             connect_timeout: Duration::from_secs(2),
             idle_timeout: Duration::from_secs(2),
-            dns_upstream: None,
+            dns_upstream: Vec::new(),
             limiter: Arc::new(Semaphore::new(max_sessions)),
             max_streams: 8,
             capabilities: MuxCapabilities::none().with_ipv6(),

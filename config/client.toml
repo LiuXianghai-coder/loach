@@ -63,6 +63,8 @@ mode = "client"
 # 仅 mode = "server" 时生效：缓存服务端解析出的 A/AAAA 结果。
 # 缓存遵守 DNS 应答中的 TTL，命中时客户端直接应答，不再经过隧道。
 # route.exclude_domains 命中的域名不使用缓存（只走物理网卡本地解析）。
+# 缓存与服务端地址绑定：切换服务端后旧缓存会被自动丢弃；启动时还会尽力
+# 清空操作系统 DNS 缓存（浏览器自身缓存需重启浏览器或手动清空）。
 # cache = true
 # 缓存文件路径；缺省为 $XDG_CACHE_HOME/loach/dns.toml（Linux，
 # 未设置 XDG_CACHE_HOME 时为 ~/.cache/loach/dns.toml）

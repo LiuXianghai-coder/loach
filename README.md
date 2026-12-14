@@ -344,6 +344,14 @@ IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」�
 - 缓存文件损坏、版本不符或不存在时会自动从空缓存开始，不影响代理；异步写入
   使用临时文件 + rename 原子替换，进程异常退出最多丢失一个刷新周期（10 秒）
   的更新。
+- 缓存文件记录了生成它的服务端地址；切换 `server.address`（尤其是切换到不同
+  区域的服务器）后，旧服务端的缓存条目会被丢弃。即使 `cache = false`，启动时
+  也会删除属于其他服务端或旧版本的遗留缓存文件。
+- `mode = "server"` 启动时，客户端还会尽力清空系统 DNS 缓存（Linux 依次尝试
+  `resolvectl flush-caches`、`nscd -i hosts`；Windows 使用 `ipconfig /flushdns`；
+  macOS 使用 `dscacheutil -flushcache` 与 `killall -HUP mDNSResponder`）。
+  **浏览器自带的 DNS 缓存（如 Chrome）不受影响**，切换服务端后建议重启浏览器
+  或清空其 DNS 缓存，避免继续使用旧区域解析出的地址。
 
 ## IPv6 支持
 拦截层现已支持 IPv6，与 IPv4 共用同一套隧道：

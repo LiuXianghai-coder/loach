@@ -32,7 +32,7 @@ use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
 use super::direct::DirectConnector;
-use super::dns_cache::{DnsCache, default_cache_path};
+use super::dns_cache::{DnsCache, default_cache_path, discard_stale_file};
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
 use super::sniff::{Classify, MAX_SNIFF_BYTES, PrefixedStream, classify, sniff_initial};
 use crate::domain::DomainPatterns;
@@ -178,6 +178,10 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     // IPv6/链路本地 DNS，避免应用绕过 TUN 拿到污染答案；退出时恢复。
     #[cfg(target_os = "linux")]
     let _resolver = super::resolver::SystemResolverGuard::install(config);
+    if config.dns.mode == DnsMode::Server {
+        // 切换服务端（尤其是不同区域）后系统解析器可能仍缓存旧服务端的答案。
+        super::dns_flush::flush_system_cache().await;
+    }
     let installed = install_routes(config, &device_name, &server_ips);
     let ipv6_ready = installed.ipv6_ready;
     let direct_resolver = Arc::new(super::dns::DirectResolver::new(installed.dns_upstreams));
@@ -192,7 +196,12 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         );
     }
     let _routes = installed.guard;
-    let cache = load_dns_cache(config, &exclude_domains);
+    let server_id = {
+        let mut addresses: Vec<String> = server_addrs.iter().map(ToString::to_string).collect();
+        addresses.sort();
+        addresses.join(",")
+    };
+    let cache = load_dns_cache(config, &exclude_domains, &server_id);
     if let Some(cache) = &cache {
         if let Some(path) = cache.path() {
             info!(path = %path.display(), "服务端 DNS 缓存已启用");
@@ -500,8 +509,9 @@ fn ipv6_proxying_enabled(config: &ClientConfig, ipv6_ready: bool) -> bool {
 fn load_dns_cache(
     config: &ClientConfig,
     exclude_domains: &DomainPatterns,
+    server_id: &str,
 ) -> Option<Arc<DnsCache>> {
-    if !config.dns.cache || config.dns.mode != DnsMode::Server {
+    if config.dns.mode != DnsMode::Server {
         return None;
     }
     let path = config
@@ -510,7 +520,12 @@ fn load_dns_cache(
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_cache_path);
-    let cache = DnsCache::load(Some(path));
+    if !config.dns.cache {
+        // 即使关闭缓存，也在切换服务端后清理遗留的旧缓存文件。
+        discard_stale_file(&path, server_id);
+        return None;
+    }
+    let cache = DnsCache::load_for_server(Some(path), server_id);
     cache.remove_matching(|name| exclude_domains.matches(name));
     Some(Arc::new(cache))
 }
@@ -1047,15 +1062,20 @@ exclude = ["127.0.0.0/8"]
     #[test]
     fn skips_dns_cache_in_client_mode() {
         // 默认配置是 client 模式；即使 cache 默认开启也不应创建缓存。
-        assert!(load_dns_cache(&sample_config(), &DomainPatterns::default()).is_none());
+        assert!(
+            load_dns_cache(&sample_config(), &DomainPatterns::default(), "test:8443").is_none()
+        );
     }
 
     #[test]
     fn skips_dns_cache_when_disabled() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dns.toml");
         let mut config = sample_config();
         config.dns.mode = DnsMode::Server;
         config.dns.cache = false;
-        assert!(load_dns_cache(&config, &DomainPatterns::default()).is_none());
+        config.dns.cache_file = Some(path.display().to_string());
+        assert!(load_dns_cache(&config, &DomainPatterns::default(), "test:8443").is_none());
     }
 
     #[test]
@@ -1116,7 +1136,7 @@ cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
         config.dns.mode = DnsMode::Server;
         config.dns.cache_file = Some(path.display().to_string());
 
-        let cache = load_dns_cache(&config, &DomainPatterns::default()).unwrap();
+        let cache = load_dns_cache(&config, &DomainPatterns::default(), "test:8443").unwrap();
         assert_eq!(cache.path(), Some(path.as_path()));
     }
 

@@ -30,7 +30,7 @@ pub const DNS_TYPE_A: u16 = 1;
 pub const DNS_TYPE_AAAA: u16 = 28;
 
 /// 缓存文件格式版本；不匹配时丢弃整个文件重新开始。
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 /// 内存与文件中的最大条目数，超出后优先淘汰最早过期的条目。
 const MAX_ENTRIES: usize = 4096;
 /// 单条缓存的最长存活时间（秒）,避免异常的超大 TTL 长期占位。
@@ -55,6 +55,8 @@ struct MemoryEntry {
 pub struct DnsCache {
     entries: RwLock<HashMap<(String, u16), MemoryEntry>>,
     path: Option<PathBuf>,
+    /// 生成该缓存的 loach-server 标识；切换服务端时丢弃旧条目。
+    server: Option<String>,
     dirty: AtomicBool,
 }
 
@@ -64,15 +66,30 @@ impl DnsCache {
         Self {
             entries: RwLock::new(HashMap::new()),
             path: None,
+            server: None,
             dirty: AtomicBool::new(false),
         }
     }
 
     /// 从 `path` 读取缓存；文件不存在、损坏或版本不符时从空缓存开始。
+    #[cfg(test)]
     pub fn load(path: Option<PathBuf>) -> Self {
+        Self::load_with_server(path, None)
+    }
+
+    /// 从 `path` 读取属于 `server` 的缓存。
+    ///
+    /// 缓存文件记录了生成它的服务端地址；切换到另一台/另一区域的服务端后
+    /// 旧地址缓存会被丢弃（不同区域的 DNS 视角可能不同）。
+    pub fn load_for_server(path: Option<PathBuf>, server: &str) -> Self {
+        Self::load_with_server(path, Some(server.to_owned()))
+    }
+
+    fn load_with_server(path: Option<PathBuf>, server: Option<String>) -> Self {
         let cache = Self {
             entries: RwLock::new(HashMap::new()),
             path,
+            server,
             dirty: AtomicBool::new(false),
         };
         if let Some(path) = cache.path.as_deref() {
@@ -142,6 +159,7 @@ impl DnsCache {
         let now = now_unix();
         let file = CacheFile {
             version: CACHE_VERSION,
+            server: self.server.clone().unwrap_or_default(),
             entries: self
                 .entries_read()
                 .iter()
@@ -248,6 +266,18 @@ impl DnsCache {
                 "DNS 缓存版本不匹配，将从空缓存开始"
             );
             return;
+        }
+        if let Some(expected) = &self.server {
+            if file.server != *expected {
+                warn!(
+                    path = %path.display(),
+                    cached = %file.server,
+                    current = %expected,
+                    "DNS 缓存来自其他服务端，已丢弃旧条目"
+                );
+                self.dirty.store(true, Ordering::Release);
+                return;
+            }
         }
 
         let now = now_unix();
@@ -382,9 +412,36 @@ pub fn default_cache_path() -> PathBuf {
     std::env::temp_dir().join("loach").join("dns.toml")
 }
 
+/// 如果缓存文件属于其他服务端、版本过旧或无法解析，则删除该文件。
+///
+/// 即使关闭了 `dns.cache`，也用它清理切换服务端后遗留的旧缓存。
+pub fn discard_stale_file(path: &Path, server: &str) {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return,
+    };
+    let current = toml::from_str::<CacheFile>(&text)
+        .map(|file| file.version == CACHE_VERSION && file.server == server)
+        .unwrap_or(false);
+    if current {
+        return;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => debug!(
+            path = %path.display(),
+            "已删除过期或属于其他服务端的 DNS 缓存文件"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(path = %path.display(), %error, "删除过期 DNS 缓存文件失败"),
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct CacheFile {
     version: u32,
+    /// 生成缓存的 loach-server 标识；旧版本文件没有该字段。
+    #[serde(default)]
+    server: String,
     #[serde(default)]
     entries: Vec<FileEntry>,
 }
@@ -606,6 +663,7 @@ mod tests {
         let path = directory.path().join("dns.toml");
         let file = CacheFile {
             version: CACHE_VERSION,
+            server: String::new(),
             entries: vec![
                 FileEntry {
                     name: "expired.example".to_owned(),
@@ -644,6 +702,7 @@ mod tests {
             &path,
             toml::to_string(&CacheFile {
                 version: CACHE_VERSION + 1,
+                server: String::new(),
                 entries: vec![FileEntry {
                     name: "example.com".to_owned(),
                     record_type: "A".to_owned(),
@@ -659,6 +718,43 @@ mod tests {
                 .lookup("example.com", DNS_TYPE_A)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn discards_entries_when_server_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dns.toml");
+        {
+            let cache = DnsCache::load_for_server(Some(path.clone()), "server-a:8443");
+            cache.store("www.example.com", DNS_TYPE_A, &[record("1.2.3.4", 300)]);
+            cache.flush().await.unwrap();
+        }
+        let same = DnsCache::load_for_server(Some(path.clone()), "server-a:8443");
+        assert!(same.lookup("www.example.com", DNS_TYPE_A).is_some());
+        let other = DnsCache::load_for_server(Some(path), "server-b:8443");
+        assert!(other.lookup("www.example.com", DNS_TYPE_A).is_none());
+    }
+
+    #[test]
+    fn discard_stale_file_removes_other_server_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dns.toml");
+        let file = CacheFile {
+            version: CACHE_VERSION,
+            server: "server-a:8443".to_owned(),
+            entries: vec![FileEntry {
+                name: "example.com".to_owned(),
+                record_type: "A".to_owned(),
+                addresses: vec!["1.2.3.4".to_owned()],
+                expires_at: now_unix() + 300,
+            }],
+        };
+        std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
+
+        discard_stale_file(&path, "server-a:8443");
+        assert!(path.exists());
+        discard_stale_file(&path, "server-b:8443");
+        assert!(!path.exists());
     }
 
     #[test]

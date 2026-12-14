@@ -14,6 +14,7 @@ mod capture;
 mod direct;
 mod dns;
 mod dns_cache;
+mod dns_flush;
 mod icmp;
 mod packet;
 #[cfg(target_os = "linux")]

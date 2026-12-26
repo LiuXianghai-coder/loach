@@ -1,0 +1,29 @@
+#!/bin/sh
+set -e
+
+. /usr/share/debconf/confmodule
+
+default_home() {
+    home=""
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+    fi
+    if [ -z "$home" ]; then
+        home="${HOME:-/root}"
+    fi
+    printf '%s' "$home"
+}
+
+db_get loach-server/config-path || true
+if [ -z "${RET:-}" ]; then
+    db_set loach-server/config-path "$(default_home)/.loach/server/loach_server.toml"
+fi
+db_input high loach-server/config-path || true
+db_go || true
+
+db_get loach-server/start-service || true
+if [ -z "${RET:-}" ]; then
+    db_set loach-server/start-service true
+fi
+db_input high loach-server/start-service || true
+db_go || true

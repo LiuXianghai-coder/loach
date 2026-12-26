@@ -1,0 +1,112 @@
+#!/bin/sh
+set -e
+
+. /usr/share/debconf/confmodule
+
+log() {
+    echo "loach-server: $*" >&2
+}
+
+default_home() {
+    home=""
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+    fi
+    if [ -z "$home" ]; then
+        home="${HOME:-/root}"
+    fi
+    printf '%s' "$home"
+}
+
+case "$1" in
+    configure)
+        # 使用 apt/dpkg-preconfigure 安装时 config 脚本已经保存答案；
+        # 直接 dpkg -i 时这里补做一次交互询问。
+        db_get loach-server/config-path || true
+        if [ -z "${RET:-}" ]; then
+            db_set loach-server/config-path "$(default_home)/.loach/server/loach_server.toml"
+            db_input high loach-server/config-path || true
+            db_go || true
+        fi
+        db_get loach-server/config-path || true
+        CONFIG_INPUT="${RET:-}"
+
+        db_get loach-server/start-service || true
+        if [ -z "${RET:-}" ]; then
+            db_set loach-server/start-service true
+            db_input high loach-server/start-service || true
+            db_go || true
+        fi
+        db_get loach-server/start-service || true
+        START_SERVICE="${RET:-true}"
+        db_stop || true
+
+        if [ -z "$CONFIG_INPUT" ]; then
+            CONFIG_INPUT="$(default_home)/.loach/server/loach_server.toml"
+        fi
+
+        # 展开开头的 ~
+        case "$CONFIG_INPUT" in
+            "~") CONFIG_INPUT="$(default_home)" ;;
+            "~/"*) CONFIG_INPUT="$(default_home)/${CONFIG_INPUT#"~/"}" ;;
+            /*) ;;
+            *) CONFIG_INPUT="$(default_home)/${CONFIG_INPUT}" ;;
+        esac
+
+        # 目录路径（以 / 结尾或已存在的目录）自动追加 loach_server.toml
+        case "$CONFIG_INPUT" in
+            */) CONFIG_INPUT="${CONFIG_INPUT}loach_server.toml" ;;
+        esac
+        if [ -d "$CONFIG_INPUT" ]; then
+            CONFIG_INPUT="${CONFIG_INPUT%/}/loach_server.toml"
+        fi
+
+        CONFIG_DIR=$(dirname -- "$CONFIG_INPUT")
+        mkdir -p -- "$CONFIG_DIR"
+
+        CREATED=0
+        if [ ! -e "$CONFIG_INPUT" ]; then
+            install -m 600 /usr/share/loach-server/server.toml "$CONFIG_INPUT"
+            CREATED=1
+        fi
+
+        # 记录配置文件的绝对路径，供 systemd 启动脚本读取。
+        mkdir -p /etc/loach-server
+        printf '%s\n' "$CONFIG_INPUT" > /etc/loach-server/config-path
+        chmod 644 /etc/loach-server/config-path
+
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            if [ -z "${2:-}" ]; then
+                # 首次安装：按用户确认结果启用并启动服务。
+                if [ "$START_SERVICE" = "true" ]; then
+                    systemctl enable loach-server.service >/dev/null 2>&1 || true
+                    if ! systemctl restart loach-server.service; then
+                        log "启动 loach-server 服务失败，请检查配置文件: $CONFIG_INPUT"
+                    fi
+                else
+                    systemctl disable loach-server.service >/dev/null 2>&1 || true
+                    systemctl stop loach-server.service >/dev/null 2>&1 || true
+                fi
+            else
+                # 升级/重新配置：仅在服务原本处于运行状态时重启，
+                # 不覆盖用户手动停止服务的意图。
+                if systemctl is-active --quiet loach-server.service 2>/dev/null; then
+                    if ! systemctl restart loach-server.service; then
+                        log "重启 loach-server 服务失败，请检查配置文件: $CONFIG_INPUT"
+                    fi
+                fi
+            fi
+        else
+            log "未检测到运行中的 systemd；可稍后执行: systemctl enable --now loach-server"
+        fi
+
+        if [ "$CREATED" = "1" ]; then
+            log "已创建配置文件: $CONFIG_INPUT"
+        fi
+        log "配置文件路径: $CONFIG_INPUT"
+        log "请确认其中的 token 等配置后执行: sudo systemctl restart loach-server"
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,16 @@
+[Unit]
+Description=Loach proxy server
+Documentation=file:/usr/share/doc/loach-server/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/loach-server/launcher
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+EnvironmentFile=-/etc/default/loach-server
+
+[Install]
+WantedBy=multi-user.target

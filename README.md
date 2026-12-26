@@ -111,6 +111,54 @@ cargo run -p loach-client -- config/client.toml
 > `route.exclude` 手动指定其他需要直连的网段，或用 `route.exclude_domains`
 > 指定需要直连的域名（见下文「域名直连」）。
 
+# Debian 打包（loach-server）
+仓库提供 `packaging/build-deb.sh`，可将 `loach-server` 打包为 `loach-server-${version}.deb`：
+
+```bash
+# 版本号优先级：VERSION 环境变量 > 当前提交上的 v* 标签 > workspace Cargo.toml
+./packaging/build-deb.sh
+# 也可显式指定版本与输出目录
+VERSION=1.0.0 OUTPUT_DIR=dist ./packaging/build-deb.sh
+```
+
+安装（需要 root）：
+
+```bash
+sudo apt install ./loach-server-1.0.0.deb
+# 或
+sudo dpkg -i loach-server-1.0.0.deb
+```
+
+安装过程通过 debconf 交互：
+
+1. 输入 `loach_server.toml` 的路径，默认 `~/.loach/server/loach_server.toml`
+   （以 sudo 安装时 `~` 为原始用户家目录，否则为 `/root`）。可以输入目录
+   （以 `/` 结尾或已存在），会自动追加 `loach_server.toml`；也可以输入完整文件路径。
+2. 确认是否立即启动服务。确认后安装程序会把示例配置
+   （`/usr/share/loach-server/server.toml`）复制到该路径（文件已存在时保留原文件，
+   新建文件权限为 600），并启用、启动 systemd 服务 `loach-server.service`，
+   在后台持续转发数据，直到手动 `systemctl stop loach-server`。
+
+管理命令：
+
+```bash
+sudo systemctl status loach-server
+sudo systemctl restart loach-server   # 修改配置文件（特别是 token）后重启
+sudo systemctl stop loach-server
+sudo dpkg-reconfigure loach-server    # 重新选择配置文件路径
+```
+
+说明：
+
+- 实际配置路径记录在 `/etc/loach-server/config-path`，systemd 服务通过
+  `/usr/lib/loach-server/launcher` 读取该路径并启动 `/usr/bin/loach-server`。
+- 服务默认以 root 运行，以便创建 ICMP socket（非 root 需要 `CAP_NET_RAW` 或放开
+  `net.ipv4.ping_group_range`）；systemd 单元的 `LimitNOFILE` 设为 65536。可通过
+  `/etc/default/loach-server` 设置 `RUST_LOG` 等环境变量。
+- 卸载（`sudo apt remove loach-server`）会停止并禁用服务；`purge` 会删除
+  `/etc/loach-server`，但不会删除用户指定路径下的配置文件。
+- 非交互安装（`DEBIAN_FRONTEND=noninteractive`）使用默认路径和默认启动选项。
+
 # 多路复用
 客户端与服务端之间默认只建立少量长 TCP 连接，每条被拦截的 TCP 连接、DNS 查询
 和 ICMP 请求都会在连接上打开一条独立的 yamux stream，因此新会话不再需要额外的

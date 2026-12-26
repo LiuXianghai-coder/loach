@@ -1,0 +1,16 @@
+Template: loach-server/config-path
+Type: string
+Default: ~/.loach/server/loach_server.toml
+Description: Path to the loach-server configuration file:
+ Enter the path used for the loach-server configuration file
+ (loach_server.toml). You may enter either a directory (ending with "/")
+ or a full file path; if a directory is given, loach_server.toml is
+ created inside it. A leading "~" expands to the home directory of the
+ user running the installation.
+
+Template: loach-server/start-service
+Type: boolean
+Default: true
+Description: Start the loach-server service after configuration?
+ The loach-server systemd service will be enabled and started in the
+ background after the configuration file has been installed.

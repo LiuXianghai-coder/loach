@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+
+CONFIG_POINTER=/etc/loach-server/config-path
+if [ ! -r "$CONFIG_POINTER" ]; then
+    echo "loach-server: 缺少配置文件路径记录 $CONFIG_POINTER" >&2
+    exit 1
+fi
+
+CONFIG_PATH=$(cat "$CONFIG_POINTER")
+if [ -z "$CONFIG_PATH" ]; then
+    echo "loach-server: $CONFIG_POINTER 为空" >&2
+    exit 1
+fi
+if [ ! -r "$CONFIG_PATH" ]; then
+    echo "loach-server: 无法读取配置文件 $CONFIG_PATH" >&2
+    exit 1
+fi
+
+exec /usr/bin/loach-server "$CONFIG_PATH"

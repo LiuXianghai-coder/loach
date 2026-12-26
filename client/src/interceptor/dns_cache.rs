@@ -412,27 +412,46 @@ pub fn default_cache_path() -> PathBuf {
     std::env::temp_dir().join("loach").join("dns.toml")
 }
 
-/// 如果缓存文件属于其他服务端、版本过旧或无法解析，则删除该文件。
-///
-/// 即使关闭了 `dns.cache`，也用它清理切换服务端后遗留的旧缓存。
-pub fn discard_stale_file(path: &Path, server: &str) {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(_) => return,
-    };
-    let current = toml::from_str::<CacheFile>(&text)
-        .map(|file| file.version == CACHE_VERSION && file.server == server)
-        .unwrap_or(false);
-    if current {
-        return;
+/// 在 `/etc/passwd` 内容中查找用户的家目录。
+fn home_from_passwd(passwd: &str, user: &str) -> Option<String> {
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[0] == user {
+            return Some(fields[5].to_owned());
+        }
     }
+    None
+}
+
+/// 返回通过 sudo 启动时原始登录用户的默认缓存文件路径。
+///
+/// sudo 通常会把 `HOME` 重置为 root 的家目录，导致旧版本留在原用户家目录
+/// 下的缓存文件不会被当前默认路径清理；启动时一并删除。
+pub fn sudo_user_cache_path() -> Option<PathBuf> {
+    let user = std::env::var("SUDO_USER").ok()?;
+    if user.is_empty() || user == "root" {
+        return None;
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let home = home_from_passwd(&passwd, &user)?;
+    Some(
+        PathBuf::from(home)
+            .join(".cache")
+            .join("loach")
+            .join("dns.toml"),
+    )
+}
+
+/// 删除磁盘上的 DNS 缓存文件（不存在时忽略）。
+///
+/// 启动时用它丢弃上次运行留下的解析结果：即使服务端未变，服务端/上游的
+/// 解析结果也可能已经变化，或旧文件本身受到污染；本次会话的缓存会在后续
+/// 查询中重新建立。
+pub fn remove_cache_file(path: &Path) {
     match std::fs::remove_file(path) {
-        Ok(()) => debug!(
-            path = %path.display(),
-            "已删除过期或属于其他服务端的 DNS 缓存文件"
-        ),
+        Ok(()) => debug!(path = %path.display(), "已清除旧的 DNS 缓存文件"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => warn!(path = %path.display(), %error, "删除过期 DNS 缓存文件失败"),
+        Err(error) => warn!(path = %path.display(), %error, "删除 DNS 缓存文件失败"),
     }
 }
 
@@ -736,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn discard_stale_file_removes_other_server_cache() {
+    fn remove_cache_file_deletes_existing_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("dns.toml");
         let file = CacheFile {
@@ -750,11 +769,21 @@ mod tests {
             }],
         };
         std::fs::write(&path, toml::to_string(&file).unwrap()).unwrap();
-
-        discard_stale_file(&path, "server-a:8443");
-        assert!(path.exists());
-        discard_stale_file(&path, "server-b:8443");
+        remove_cache_file(&path);
         assert!(!path.exists());
+        // 文件不存在时不报错。
+        remove_cache_file(&path);
+    }
+
+    #[test]
+    fn parses_home_from_passwd() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nlxh:x:1000:1000:,,,:/home/lxh:/bin/bash\n";
+        assert_eq!(
+            home_from_passwd(passwd, "lxh").as_deref(),
+            Some("/home/lxh")
+        );
+        assert_eq!(home_from_passwd(passwd, "root").as_deref(), Some("/root"));
+        assert!(home_from_passwd(passwd, "nobody").is_none());
     }
 
     #[test]

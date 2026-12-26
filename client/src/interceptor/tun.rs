@@ -32,7 +32,7 @@ use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
 use super::direct::DirectConnector;
-use super::dns_cache::{DnsCache, default_cache_path, discard_stale_file};
+use super::dns_cache::{DnsCache, default_cache_path, remove_cache_file, sudo_user_cache_path};
 use super::route::{install as install_routes, ipv4_netmask, ipv6_netmask};
 use super::sniff::{Classify, MAX_SNIFF_BYTES, PrefixedStream, classify, sniff_initial};
 use crate::domain::DomainPatterns;
@@ -514,15 +514,25 @@ fn load_dns_cache(
     if config.dns.mode != DnsMode::Server {
         return None;
     }
+    let configured_path = config.dns.cache_file.is_some();
     let path = config
         .dns
         .cache_file
         .as_deref()
         .map(PathBuf::from)
         .unwrap_or_else(default_cache_path);
+    // 启动时总是丢弃持久化的旧缓存，避免继续使用上次运行（或其他服务端/
+    // 区域）留下的解析结果；本次会话中仍会重新建立缓存。
+    remove_cache_file(&path);
+    if !configured_path {
+        // sudo 会把 HOME 重置为 /root，一并清理原始登录用户家目录下的遗留文件。
+        if let Some(sudo_path) = sudo_user_cache_path() {
+            if sudo_path != path {
+                remove_cache_file(&sudo_path);
+            }
+        }
+    }
     if !config.dns.cache {
-        // 即使关闭缓存，也在切换服务端后清理遗留的旧缓存文件。
-        discard_stale_file(&path, server_id);
         return None;
     }
     let cache = DnsCache::load_for_server(Some(path), server_id);
@@ -1126,6 +1136,20 @@ cidrs = ["0.0.0.0/0", "2000::/3", "fc00::/7"]
 
         config.dns.filter_aaaa = true;
         assert!(effective_filter_aaaa(&config, true));
+    }
+
+    #[tokio::test]
+    async fn clears_persisted_dns_cache_on_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("dns.toml");
+        std::fs::write(&path, "version = 1\nentries = []\n").unwrap();
+        let mut config = sample_config();
+        config.dns.mode = DnsMode::Server;
+        config.dns.cache_file = Some(path.display().to_string());
+
+        let cache = load_dns_cache(&config, &DomainPatterns::default(), "test:8443").unwrap();
+        assert!(cache.lookup("example.com", 1).is_none());
+        assert!(!path.exists(), "启动时应删除磁盘上的旧 DNS 缓存文件");
     }
 
     #[test]

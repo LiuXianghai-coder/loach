@@ -143,54 +143,7 @@ sudo systemctl disable loach-server
 
 ## 在 Ubuntu Docker 容器中验证
 
-由于 Docker 环境通常没有 systemd，建议分两步验证。
-
-### 方案 A：普通 Ubuntu 容器（验证 debconf、配置路径和安装文件）
-
-```bash
-docker run -it --rm \
-  -v "$PWD/loach-server-1.0.0.deb:/tmp/loach-server.deb:ro" \
-  ubuntu:24.04 bash
-```
-
-容器内执行：
-
-```bash
-apt-get update
-DEBIAN_FRONTEND=readline apt-get install -y /tmp/loach-server.deb
-```
-
-按提示输入配置路径（例如 `/opt/loach/config/` 验证目录自动追加 `loach_server.toml`），确认启动选项。普通容器没有 systemd，`postinst` 会提示未检测到 systemd，这是预期行为。
-
-验证安装结果：
-
-```bash
-cat /etc/loach-server/config-path
-ls -l "$(cat /etc/loach-server/config-path)"
-head -20 "$(cat /etc/loach-server/config-path)"
-
-ls -l /usr/bin/loach-server \
-      /usr/lib/loach-server/launcher \
-      /usr/lib/systemd/system/loach-server.service \
-      /usr/share/loach-server/server.toml
-
-# 通过 launcher 手动启动，验证监听端口
-/usr/lib/loach-server/launcher &
-sleep 1
-apt-get install -y iproute2
-ss -ltnp | grep 8443
-kill %1
-```
-
-也可以单独验证直接 `dpkg -i` 的交互询问（`postinst` 中有补问逻辑）：
-
-```bash
-DEBIAN_FRONTEND=readline dpkg -i /tmp/loach-server.deb
-```
-
-（若提示缺少依赖，先执行 `apt-get update && apt-get install -y debconf libc6 libgcc-s1`。）
-
-### 方案 B：带 systemd 的 Ubuntu 容器（验证完整 daemon 生命周期）
+使用带 systemd 的 Ubuntu 容器验证完整安装与服务生命周期。容器内以 root 身份安装，配置默认路径为 `~/.loach/server/loach_server.toml`，即 `/root/.loach/server/loach_server.toml`；父目录不存在时 `postinst` 会自动创建。
 
 先构建带 systemd 的测试镜像：
 
@@ -228,11 +181,16 @@ apt-get update
 DEBIAN_FRONTEND=readline apt-get install -y /tmp/loach-server.deb
 ```
 
-安装时选择配置路径（例如 `/opt/loach/config/`）并确认启动服务，然后验证：
+安装时保持默认配置路径 `~/.loach/server/loach_server.toml`（容器内即
+`/root/.loach/server/loach_server.toml`），并确认启动服务。然后验证：
 
 ```bash
 cat /etc/loach-server/config-path
-ls -l /opt/loach/config/loach_server.toml
+# 预期输出: /root/.loach/server/loach_server.toml
+
+CONFIG_FILE=$(cat /etc/loach-server/config-path)
+ls -l "$CONFIG_FILE"
+head -20 "$CONFIG_FILE"
 
 systemctl is-enabled loach-server      # enabled
 systemctl is-active loach-server       # active
@@ -244,19 +202,21 @@ ss -ltnp | grep 8443                   # 监听 0.0.0.0:8443
 验证修改配置后重启、手动停止、重新配置路径与卸载：
 
 ```bash
-sed -i 's/token = "change-me"/token = "test-token"/' /opt/loach/config/loach_server.toml
+CONFIG_FILE=$(cat /etc/loach-server/config-path)
+sed -i 's/token = "change-me"/token = "test-token"/' "$CONFIG_FILE"
 systemctl restart loach-server
-systemctl is-active loach-server
+systemctl is-active loach-server       # active
 
 systemctl stop loach-server
 systemctl is-active loach-server || echo "已停止"
 systemctl start loach-server
+systemctl is-active loach-server       # active
 
-dpkg-reconfigure loach-server
+dpkg-reconfigure loach-server          # 可重新选择配置路径，默认仍为 ~/.loach/server/loach_server.toml
 cat /etc/loach-server/config-path
 
 apt-get remove -y loach-server
-ls /opt/loach/config/loach_server.toml     # 用户配置保留
+ls -l "$CONFIG_FILE"                   # 用户配置保留
 apt-get purge -y loach-server
 ls /etc/loach-server 2>&1 || echo "已清理"
 ```
@@ -271,4 +231,4 @@ docker rm -f loach-test
 ### 常见排查
 
 - `docker pull` 失败时检查 `~/.docker/config.json` 中的凭据（`credsStore`）与代理配置；容器内无法更新 apt 时检查 Docker 网络/代理设置，必要时尝试 `--network host`。
-- 普通容器（方案 A）中 `postinst` 提示未检测到 systemd 并跳过启动是预期行为；完整服务验证请使用方案 B。
+- 如果 `postinst` 提示未检测到 systemd，请确认容器以 `/sbin/init` 启动并挂载了 cgroup（上面的 `docker run` 参数）。

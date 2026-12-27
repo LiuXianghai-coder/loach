@@ -9,6 +9,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -84,6 +85,12 @@ fn ip_protocol(packet: &[u8]) -> Option<u8> {
 
 /// 启动 TUN 流量拦截，直到进程被终止。
 pub async fn run(config: &ClientConfig) -> Result<()> {
+    // 客户端显式配置的上游解析器：客户端自身解析与服务端共用同一列表，
+    // 避免依赖宿主机的系统 DNS 配置。
+    let configured_dns = config.dns.upstream_addrs()?;
+    if let Some(upstreams) = &configured_dns {
+        info!(?upstreams, "客户端 DNS 上游解析器");
+    }
     let capture_expression = config
         .capture
         .filter
@@ -98,7 +105,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     let capture_filter = match capture_filter {
         Some(filter) => Some(
             filter
-                .resolve_hostnames()
+                .resolve_hostnames(configured_dns.as_deref())
                 .await
                 .context("failed to resolve capture.filter host")?,
         ),
@@ -112,7 +119,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     // 服务端地址解析与能力探测必须在创建 TUN、安装路由之前完成：
     // 此时 DNS 查询与到服务端的连接都走物理网络。
-    let server_addrs = resolve_server(&config.server.address).await?;
+    let server_addrs = resolve_server(&config.server.address, configured_dns.as_deref()).await?;
     let server_ipv6 = match crate::mux::probe_capabilities(&server_addrs, tls.as_ref()).await {
         Some(capabilities) => {
             debug!(ipv6 = capabilities.ipv6(), "服务端能力探测完成");
@@ -573,11 +580,30 @@ fn build_configuration(config: &ClientConfig) -> Result<tun::Configuration> {
 }
 
 /// 在安装 TUN 路由之前解析服务端地址并缓存，避免后续建连依赖 DNS。
-async fn resolve_server(address: &str) -> Result<Vec<SocketAddr>> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(address)
-        .await
-        .with_context(|| format!("failed to resolve server address `{address}`"))?
-        .collect();
+///
+/// 配置了 `dns.upstream` 且 `server.address` 为域名时，使用配置的上游解析，
+/// 不依赖宿主机 DNS。
+async fn resolve_server(
+    address: &str,
+    upstreams: Option<&[SocketAddr]>,
+) -> Result<Vec<SocketAddr>> {
+    let addrs: Vec<SocketAddr> = if let Some(upstreams) = upstreams {
+        if let Ok(TargetAddr::Domain { host, port }) = TargetAddr::from_str(address) {
+            super::dns::resolve_with_upstreams(&host, port, upstreams)
+                .await
+                .with_context(|| format!("failed to resolve server address `{address}`"))?
+        } else {
+            tokio::net::lookup_host(address)
+                .await
+                .with_context(|| format!("failed to resolve server address `{address}`"))?
+                .collect()
+        }
+    } else {
+        tokio::net::lookup_host(address)
+            .await
+            .with_context(|| format!("failed to resolve server address `{address}`"))?
+            .collect()
+    };
     if addrs.is_empty() {
         bail!("server address `{address}` resolved to no addresses");
     }
@@ -1059,14 +1085,42 @@ exclude = ["127.0.0.0/8"]
 
     #[tokio::test]
     async fn resolves_server_ip() {
-        let addresses = resolve_server("127.0.0.1:8443").await.unwrap();
+        let addresses = resolve_server("127.0.0.1:8443", None).await.unwrap();
         assert_eq!(addresses, vec![SocketAddr::from(([127, 0, 0, 1], 8443))]);
     }
 
     #[tokio::test]
     async fn rejects_empty_server_resolution() {
         // `invalid:99999` 不是可解析的地址，解析应当失败。
-        assert!(resolve_server("invalid:99999").await.is_err());
+        assert!(resolve_server("invalid:99999", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn resolves_server_domain_with_configured_upstream() {
+        let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = responder.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            for _ in 0..2 {
+                let (read, peer) = responder.recv_from(&mut buffer).await.unwrap();
+                let query = &buffer[..read];
+                let mut response = vec![query[0], query[1], 0x81, 0x80, 0, 1];
+                response.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+                response.extend_from_slice(&query[12..]);
+                response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+                response.extend_from_slice(&[0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+                responder.send_to(&response, peer).await.unwrap();
+            }
+        });
+
+        let addresses = resolve_server("loach.test:8443", Some(&[upstream]))
+            .await
+            .unwrap();
+        assert_eq!(
+            addresses,
+            vec!["1.2.3.4:8443".parse::<SocketAddr>().unwrap()]
+        );
+        server.await.unwrap();
     }
 
     #[test]

@@ -5,11 +5,11 @@
 //! UDP/IP 包写回 TUN。这样应用拿到的地址与「服务端视角」保持一致。
 
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use loach_common::protocol::{Message, TargetAddr};
@@ -46,7 +46,7 @@ const DNS_CLASS_IN: u16 = 1;
 /// 单个上游 DNS 及其物理网卡。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirectUpstream {
-    server: IpAddr,
+    server: SocketAddr,
     device: String,
 }
 
@@ -67,10 +67,11 @@ pub struct DirectResolver {
 impl DirectResolver {
     /// `upstreams` 为「DNS 服务器地址 + 物理网卡名」，必须在安装 TUN
     /// 路由之前采集。
-    pub fn new(upstreams: Vec<(IpAddr, String)>) -> Self {
+    pub fn new(upstreams: Vec<(SocketAddr, String)>) -> Self {
         let mut list: Vec<DirectUpstream> = Vec::new();
         for (server, device) in upstreams {
-            if server.is_loopback() || server.is_unspecified() || device.trim().is_empty() {
+            if server.ip().is_loopback() || server.ip().is_unspecified() || device.trim().is_empty()
+            {
                 continue;
             }
             if !list.iter().any(|upstream| upstream.server == server) {
@@ -91,12 +92,12 @@ impl DirectResolver {
         let mut ordered: Vec<&DirectUpstream> = self
             .upstreams
             .iter()
-            .filter(|upstream| upstream.server == preferred)
+            .filter(|upstream| upstream.server.ip() == preferred)
             .collect();
         ordered.extend(
             self.upstreams
                 .iter()
-                .filter(|upstream| upstream.server != preferred),
+                .filter(|upstream| upstream.server.ip() != preferred),
         );
 
         for upstream in ordered {
@@ -178,8 +179,120 @@ fn direct_udp_socket(upstream: &DirectUpstream) -> std::io::Result<std::net::Udp
     socket.bind_device(Some(upstream.device.as_bytes()))?;
     socket.set_nonblocking(true)?;
     let socket: std::net::UdpSocket = socket.into();
-    socket.connect((upstream.server, DNS_PORT))?;
+    socket.connect(upstream.server)?;
     Ok(socket)
+}
+
+/// 构造单问题 DNS 查询报文。
+fn build_query(id: u16, host: &str, qtype: u16) -> Result<Vec<u8>> {
+    let host = host.trim().trim_end_matches('.');
+    if host.is_empty() {
+        bail!("host name must not be empty");
+    }
+    let mut payload = Vec::with_capacity(DNS_HEADER_LEN + host.len() + 6);
+    payload.extend_from_slice(&id.to_be_bytes());
+    payload.extend_from_slice(&[0x01, 0x00]); // RD
+    payload.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    payload.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            bail!("invalid host name `{host}`");
+        }
+        payload.push(label.len() as u8);
+        payload.extend_from_slice(label.as_bytes());
+    }
+    payload.push(0);
+    payload.extend_from_slice(&qtype.to_be_bytes());
+    payload.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    Ok(payload)
+}
+
+/// 向单个上游发送一次 DNS 查询并校验响应。
+async fn query_upstream_once(upstream: SocketAddr, payload: Vec<u8>, id: u16) -> Result<Vec<u8>> {
+    let bind = if upstream.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(bind)
+        .await
+        .context("failed to bind dns socket")?;
+    socket
+        .connect(upstream)
+        .await
+        .with_context(|| format!("failed to connect dns upstream {upstream}"))?;
+    socket
+        .send(&payload)
+        .await
+        .context("failed to send dns query")?;
+    let mut buffer = vec![0u8; 4096];
+    let read = timeout(DIRECT_QUERY_TIMEOUT, socket.recv(&mut buffer))
+        .await
+        .context("timed out waiting for dns response")?
+        .context("failed to receive dns response")?;
+    if read < DNS_HEADER_LEN {
+        bail!("dns response too short: {read} bytes");
+    }
+    if u16::from_be_bytes([buffer[0], buffer[1]]) != id {
+        bail!("dns response transaction id mismatch");
+    }
+    if buffer[2] & 0x80 == 0 {
+        bail!("dns response missing QR flag");
+    }
+    buffer.truncate(read);
+    Ok(buffer)
+}
+
+/// 使用显式配置的上游 DNS 解析主机名（A/AAAA），返回带端口的地址列表。
+///
+/// 该函数使用普通 UDP 套接字，必须在安装 TUN 路由之前调用（此时查询
+/// 直接走物理网络），用于解析服务端地址和 `capture.filter` 中的主机名。
+/// 查询失败时依次尝试下一个上游。
+pub async fn resolve_with_upstreams(
+    host: &str,
+    port: u16,
+    upstreams: &[SocketAddr],
+) -> Result<Vec<SocketAddr>> {
+    if upstreams.is_empty() {
+        bail!("no dns upstream configured");
+    }
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    let mut last_error: Option<anyhow::Error> = None;
+    let mut had_response = false;
+    for qtype in [DNS_TYPE_A, DNS_TYPE_AAAA] {
+        let mut id_bytes = [0u8; 2];
+        getrandom::fill(&mut id_bytes).context("failed to generate dns query id")?;
+        let id = u16::from_be_bytes(id_bytes);
+        let payload = build_query(id, host, qtype)?;
+        let expects_ipv4 = qtype == DNS_TYPE_A;
+        for upstream in upstreams {
+            match query_upstream_once(*upstream, payload.clone(), id).await {
+                Ok(response) => {
+                    had_response = true;
+                    for address in loach_common::dns::answer_addresses(&response) {
+                        if address.is_ipv4() == expects_ipv4 && !addresses.contains(&address) {
+                            addresses.push(address);
+                        }
+                    }
+                    break;
+                }
+                Err(error) => {
+                    debug!(%upstream, host, %error, "上游 DNS 查询失败，尝试下一个");
+                    last_error = Some(error);
+                }
+            }
+        }
+    }
+    if had_response {
+        return Ok(addresses
+            .into_iter()
+            .map(|address| SocketAddr::new(address, port))
+            .collect());
+    }
+    match last_error {
+        Some(error) => Err(error).with_context(|| format!("failed to resolve `{host}`")),
+        None => Ok(Vec::new()),
+    }
 }
 
 /// 从 TUN 收到的 IP 包中解析出的 DNS 查询（UDP:53）。
@@ -944,17 +1057,17 @@ mod tests {
     #[test]
     fn filters_unusable_direct_upstreams() {
         let resolver = DirectResolver::new(vec![
-            ("192.168.1.1".parse().unwrap(), "wlp2s0".to_owned()),
-            ("192.168.1.1".parse().unwrap(), "wlp2s0".to_owned()),
-            ("127.0.0.53".parse().unwrap(), "lo".to_owned()),
-            ("8.8.8.8".parse().unwrap(), "   ".to_owned()),
-            ("0.0.0.0".parse().unwrap(), "wlp2s0".to_owned()),
+            ("192.168.1.1:53".parse().unwrap(), "wlp2s0".to_owned()),
+            ("192.168.1.1:53".parse().unwrap(), "wlp2s0".to_owned()),
+            ("127.0.0.53:53".parse().unwrap(), "lo".to_owned()),
+            ("8.8.8.8:53".parse().unwrap(), "   ".to_owned()),
+            ("0.0.0.0:53".parse().unwrap(), "wlp2s0".to_owned()),
         ]);
 
         assert_eq!(
             resolver.upstreams,
             vec![DirectUpstream {
-                server: "192.168.1.1".parse().unwrap(),
+                server: "192.168.1.1:53".parse().unwrap(),
                 device: "wlp2s0".to_owned(),
             }]
         );
@@ -1049,5 +1162,65 @@ mod tests {
         pseudo.extend_from_slice(&packet[24..26]);
         pseudo.extend_from_slice(&packet[20..20 + udp_len]);
         assert_eq!(ones_complement_sum(&pseudo), 0, "UDP checksum");
+    }
+    #[tokio::test]
+    async fn resolves_host_through_configured_upstream() {
+        let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = responder.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            for qtype in [DNS_TYPE_A, DNS_TYPE_AAAA] {
+                let (read, peer) = responder.recv_from(&mut buffer).await.unwrap();
+                let query = &buffer[..read];
+                let id = [query[0], query[1]];
+                let mut response = Vec::new();
+                response.extend_from_slice(&id);
+                response.extend_from_slice(&[0x81, 0x80, 0, 1]);
+                if qtype == DNS_TYPE_A {
+                    response.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+                } else {
+                    response.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+                }
+                response.extend_from_slice(&query[DNS_HEADER_LEN..]);
+                if qtype == DNS_TYPE_A {
+                    response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+                    response.extend_from_slice(&[0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+                }
+                responder.send_to(&response, peer).await.unwrap();
+            }
+        });
+
+        let addresses = resolve_with_upstreams("loach.test", 8443, &[upstream])
+            .await
+            .unwrap();
+        assert_eq!(addresses, vec!["1.2.3.4:8443".parse().unwrap()]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_next_configured_upstream() {
+        let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = responder.local_addr().unwrap();
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        // 立即关闭端口，让第一次查询快速收到 connection refused 并回退。
+        drop(silent);
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            for _ in 0..2 {
+                let (read, peer) = responder.recv_from(&mut buffer).await.unwrap();
+                let query = &buffer[..read];
+                let mut response = vec![query[0], query[1], 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+                response.extend_from_slice(&query[DNS_HEADER_LEN..]);
+                responder.send_to(&response, peer).await.unwrap();
+            }
+        });
+
+        // 第一个上游不可达，第二个返回空应答；整体应成功返回空列表。
+        let addresses = resolve_with_upstreams("loach.test", 8443, &[silent_addr, upstream])
+            .await
+            .unwrap();
+        assert!(addresses.is_empty());
+        server.await.unwrap();
     }
 }

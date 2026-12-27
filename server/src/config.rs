@@ -64,11 +64,16 @@ pub struct TlsConfig {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DnsConfig {
-    /// 上游 DNS 服务器，格式为 `ip:port` 或 `ip`（默认端口 53）。
+    /// 上游 DNS 服务器列表，每项格式为 `ip:port` 或 `ip`（默认端口 53）。
     ///
+    /// 支持单个字符串或字符串数组；与客户端 `[dns] upstream` 使用相同格式，
+    /// 建议两端配置相同的上游列表，保证客户端与服务端解析结果一致。
     /// 不配置时依次使用系统 `/etc/resolv.conf` 中所有可用的地址作为回退。
-    #[serde(default)]
-    pub upstream: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "loach_common::dns::deserialize_upstream_list"
+    )]
+    pub upstream: Option<Vec<String>>,
 }
 
 impl DnsConfig {
@@ -79,7 +84,7 @@ impl DnsConfig {
     /// 地址，避免单个抖动/不可达的解析器导致所有 DNS 查询失败。
     pub fn upstream_addrs(&self, ipv6_egress: bool) -> Result<Vec<SocketAddr>> {
         match &self.upstream {
-            Some(value) => Ok(vec![parse_upstream(value)?]),
+            Some(values) => loach_common::dns::parse_upstreams(values),
             None => Ok(usable_upstreams(
                 loach_common::dns::system_nameservers(),
                 ipv6_egress,
@@ -111,16 +116,6 @@ fn usable_upstreams(
         }
     }
     result
-}
-
-fn parse_upstream(value: &str) -> Result<SocketAddr> {
-    if let Ok(addr) = value.parse::<SocketAddr>() {
-        return Ok(addr);
-    }
-    let ip: IpAddr = value
-        .parse()
-        .with_context(|| format!("invalid dns.upstream `{value}`"))?;
-    Ok(SocketAddr::new(ip, 53))
 }
 
 /// 监听配置。
@@ -241,7 +236,7 @@ impl ServerConfig {
             bail!("timeout.idle_secs must be greater than 0");
         }
         if let Some(upstream) = &self.dns.upstream {
-            parse_upstream(upstream)?;
+            loach_common::dns::parse_upstreams(upstream)?;
         }
         if self.tls.enabled {
             if self
@@ -366,18 +361,40 @@ upstream = "1.1.1.1:53"
     #[test]
     fn parses_dns_upstream_forms() {
         assert_eq!(
-            parse_upstream("1.1.1.1").unwrap(),
+            loach_common::dns::parse_upstream("1.1.1.1").unwrap(),
             SocketAddr::from(([1, 1, 1, 1], 53))
         );
         assert_eq!(
-            parse_upstream("1.1.1.1:5353").unwrap(),
+            loach_common::dns::parse_upstream("1.1.1.1:5353").unwrap(),
             SocketAddr::from(([1, 1, 1, 1], 5353))
         );
         assert_eq!(
-            parse_upstream("[::1]:53").unwrap(),
+            loach_common::dns::parse_upstream("[::1]:53").unwrap(),
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 53))
         );
-        assert!(parse_upstream("not-an-ip").is_err());
+        assert!(loach_common::dns::parse_upstream("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn parses_dns_upstream_list() {
+        let text = SAMPLE.replace(
+            r#"upstream = "1.1.1.1:53""#,
+            r#"upstream = ["1.1.1.1:53", "8.8.8.8"]"#,
+        );
+        let config = ServerConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.dns.upstream_addrs(true).unwrap(),
+            vec![
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_empty_dns_upstream_list() {
+        let text = SAMPLE.replace(r#"upstream = "1.1.1.1:53""#, "upstream = []");
+        assert!(ServerConfig::parse(&text).is_err());
     }
 
     #[test]

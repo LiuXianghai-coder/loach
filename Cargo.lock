@@ -574,6 +574,7 @@ dependencies = [
  "hmac",
  "pem",
  "rustls",
+ "serde",
  "sha2",
  "socket2",
  "subtle",
@@ -582,6 +583,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
  "tracing",
  "yamux",
 ]

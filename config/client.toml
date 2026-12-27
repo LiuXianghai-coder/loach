@@ -75,6 +75,13 @@ mode = "client"
 # 路由进 TUN 的 IPv4 DNS；退出时恢复原文件。默认开启。
 # 这些地址可能让应用拿到被污染的答案（浏览器会采用最先返回的解析结果）。
 # manage_resolver = true
+# 客户端自身的上游 DNS 解析器列表（格式与服务端 [dns] upstream 相同：
+# ip、ip:port、[ipv6]:port，支持单个字符串或字符串数组）。
+# 配置后，客户端自身发起的解析（route.exclude_domains 的直连解析、
+# capture.filter 的主机名、域名形式的 server.address）都通过物理网卡
+# 直接查询这些上游，不再读取系统 DNS 配置；建议与服务端配置完全相同的
+# 列表，使两端解析结果一致。未配置时使用系统 DNS。
+# upstream = ["223.5.5.5", "8.8.8.8"]
 
 [capture]
 # tcpdump 风格抓包过滤，只影响日志，不改变代理行为。

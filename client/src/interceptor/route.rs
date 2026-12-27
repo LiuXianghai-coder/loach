@@ -11,7 +11,7 @@
 //! 度量固定为 0 以优先于物理默认路由；退出时按「前缀 + 接口 + 下一跳」删除
 //! 本次添加的路由。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::config::ClientConfig;
 
@@ -65,9 +65,9 @@ pub(super) struct InstalledRoutes {
     pub(super) direct_devices: DirectDevices,
     /// 可在物理网卡上直接使用的上游 DNS（地址 + 网卡名）。
     ///
-    /// 必须在安装 TUN 路由之前采集；为空表示无法直接查询，调用方会
-    /// 回退到经服务端解析。
-    pub(super) dns_upstreams: Vec<(IpAddr, String)>,
+    /// 优先使用客户端配置的 `dns.upstream`，未配置时使用系统 DNS 服务器。
+    /// 必须在安装 TUN 路由之前采集；为空表示无法直接查询。
+    pub(super) dns_upstreams: Vec<(SocketAddr, String)>,
     /// TUN 是否具备可用的 IPv6 地址。
     ///
     /// 为 `false` 时 IPv6 流量不会进入 TUN，调用方应过滤 AAAA 查询，
@@ -249,7 +249,14 @@ fn install_linux(
     // TUN 的路由，拿不到物理网卡与下一跳。
     let physical_v4 = physical_route(Family::V4, server_addrs);
     let physical_v6 = physical_route(Family::V6, server_addrs);
-    let dns_upstreams = physical_dns_upstreams();
+    let configured_dns = match config.dns.upstream_addrs() {
+        Ok(upstreams) => upstreams,
+        Err(error) => {
+            warn!(%error, "dns.upstream 无效，回退到系统 DNS");
+            None
+        }
+    };
+    let dns_upstreams = physical_dns_upstreams(configured_dns.as_deref());
     let direct_devices = DirectDevices {
         v4: physical_v4.as_ref().and_then(|route| route.device.clone()),
         v6: physical_v6.as_ref().and_then(|route| route.device.clone()),
@@ -337,7 +344,12 @@ fn install_linux(
         DnsMode::Client => {
             install_dns_bypass_routes(&mut guard, &config.route.cidrs, &covered_server_addrs)
         }
-        DnsMode::Server => install_dns_capture_routes(&mut guard, server_addrs, ipv6_ready),
+        DnsMode::Server => install_dns_capture_routes(
+            &mut guard,
+            server_addrs,
+            ipv6_ready,
+            configured_dns.as_deref(),
+        ),
     }
 
     // 4. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
@@ -411,27 +423,36 @@ fn physical_route(family: Family, server_addrs: &[IpAddr]) -> Option<CurrentRout
 
 /// 采集可以在物理网卡上直接查询的上游 DNS。
 ///
-/// 必须在安装 TUN 路由之前调用：`dns.mode = "server"` 之后 DNS 服务器
-/// 已被路由进 TUN，`ip route get` 只会返回 TUN 网卡。跳过本机、链路本地
-/// 和建议地址，它们无法通过物理网卡直接访问。
+/// `configured` 为客户端显式配置的 `dns.upstream`；未配置时使用系统 DNS
+/// 服务器。必须在安装 TUN 路由之前调用：`dns.mode = "server"` 之后 DNS
+/// 服务器已被路由进 TUN，`ip route get` 只会返回 TUN 网卡。跳过本机、
+/// 链路本地和未指定地址，它们无法通过物理网卡直接访问。
 #[cfg(target_os = "linux")]
-fn physical_dns_upstreams() -> Vec<(IpAddr, String)> {
+fn physical_dns_upstreams(configured: Option<&[SocketAddr]>) -> Vec<(SocketAddr, String)> {
+    let servers: Vec<SocketAddr> = match configured {
+        Some(upstreams) => upstreams.to_vec(),
+        None => loach_common::dns::system_nameservers()
+            .into_iter()
+            .map(|addr| SocketAddr::new(addr, 53))
+            .collect(),
+    };
     let mut upstreams = Vec::new();
-    for addr in loach_common::dns::system_nameservers() {
+    for server in servers {
+        let addr = server.ip();
         if addr.is_loopback() || addr.is_unspecified() || is_link_local(addr) {
             continue;
         }
-        if upstreams.iter().any(|(server, _)| *server == addr) {
+        if upstreams.iter().any(|(existing, _)| *existing == server) {
             continue;
         }
         match current_route(addr) {
             Ok(route) if !route.is_local() => {
                 if let Some(device) = route.device.filter(|device| device != "lo") {
-                    upstreams.push((addr, device));
+                    upstreams.push((server, device));
                 }
             }
-            Ok(_) => debug!(%addr, "跳过本机 DNS 服务器，无法通过物理网卡直接查询"),
-            Err(error) => debug!(%addr, %error, "无法查询 DNS 服务器路由，跳过"),
+            Ok(_) => debug!(%server, "跳过本机 DNS 服务器，无法通过物理网卡直接查询"),
+            Err(error) => debug!(%server, %error, "无法查询 DNS 服务器路由，跳过"),
         }
     }
     upstreams
@@ -507,8 +528,20 @@ fn install_dns_bypass_routes(
 
 /// 服务端解析模式：把 DNS 服务器路由进 TUN，让客户端拦截查询。
 #[cfg(target_os = "linux")]
-fn install_dns_capture_routes(guard: &mut RouteGuard, server_addrs: &[IpAddr], ipv6_ready: bool) {
-    for addr in loach_common::dns::system_nameservers() {
+fn install_dns_capture_routes(
+    guard: &mut RouteGuard,
+    server_addrs: &[IpAddr],
+    ipv6_ready: bool,
+    configured: Option<&[SocketAddr]>,
+) {
+    let mut dns_servers: Vec<IpAddr> = loach_common::dns::system_nameservers();
+    for server in configured.unwrap_or(&[]) {
+        // 只有标准 DNS 端口才能被 UDP:53 拦截逻辑识别。
+        if server.port() == 53 && !dns_servers.contains(&server.ip()) {
+            dns_servers.push(server.ip());
+        }
+    }
+    for addr in dns_servers {
         if addr.is_loopback() || addr.is_unspecified() || is_link_local(addr) {
             debug!(%addr, "跳过本机/链路本地的 DNS 服务器");
             continue;

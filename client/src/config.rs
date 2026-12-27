@@ -7,7 +7,12 @@ use loach_common::{
 };
 use serde::Deserialize;
 use std::fmt::{Display, Formatter};
-use std::{fs, net::IpAddr, path::Path, str::FromStr};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    str::FromStr,
+};
 
 use crate::domain::DomainPatterns;
 
@@ -92,6 +97,19 @@ pub struct DnsConfig {
     /// 改写为只包含会被路由进 TUN 的 IPv4 DNS 服务器，退出时恢复原内容。
     #[serde(default = "default_manage_resolver")]
     pub manage_resolver: bool,
+    /// 客户端使用的上游 DNS 服务器列表，格式与 `loach-server` 的
+    /// `[dns] upstream` 相同（`ip`、`ip:port`、`[ipv6]:port`，支持单个
+    /// 字符串或字符串数组）。
+    ///
+    /// 配置后，客户端自身的解析（`route.exclude_domains` 的直连解析、
+    /// `capture.filter` 主机名、域名形式的 `server.address`）都改用该列表，
+    /// 通过物理网卡直接查询，不再读取系统 DNS 配置。建议与服务端配置完全
+    /// 相同的列表，使两端解析结果一致。未配置时沿用当前行为（系统 DNS）。
+    #[serde(
+        default,
+        deserialize_with = "loach_common::dns::deserialize_upstream_list"
+    )]
+    pub upstream: Option<Vec<String>>,
 }
 
 impl Default for DnsConfig {
@@ -102,6 +120,17 @@ impl Default for DnsConfig {
             cache: default_dns_cache(),
             cache_file: None,
             manage_resolver: default_manage_resolver(),
+            upstream: None,
+        }
+    }
+}
+
+impl DnsConfig {
+    /// 解析显式配置的上游 DNS 地址列表；未配置时返回 `None`。
+    pub fn upstream_addrs(&self) -> Result<Option<Vec<SocketAddr>>> {
+        match &self.upstream {
+            Some(values) => Ok(Some(loach_common::dns::parse_upstreams(values)?)),
+            None => Ok(None),
         }
     }
 }
@@ -300,6 +329,9 @@ impl ClientConfig {
                 bail!("dns.cache_file must not be empty");
             }
         }
+        if let Some(upstream) = &self.dns.upstream {
+            loach_common::dns::parse_upstreams(upstream).context("invalid dns.upstream")?;
+        }
         if self.mux.connections == 0 || self.mux.connections > MAX_MUX_CONNECTIONS {
             bail!(
                 "mux.connections must be in 1..={MAX_MUX_CONNECTIONS}, got {}",
@@ -475,6 +507,51 @@ filter_aaaa = false
         assert_eq!(config.dns.mode, DnsMode::Server);
         assert!(config.dns.filter_aaaa);
         assert!(config.dns.manage_resolver, "默认应接管系统 resolver");
+    }
+
+    #[test]
+    fn parses_dns_upstream_forms() {
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\nupstream = \"223.5.5.5\"",
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.dns.upstream_addrs().unwrap(),
+            Some(vec![SocketAddr::from(([223, 5, 5, 5], 53))])
+        );
+
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\nupstream = [\"223.5.5.5:5353\", \"8.8.8.8\"]",
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.dns.upstream_addrs().unwrap(),
+            Some(vec![
+                SocketAddr::from(([223, 5, 5, 5], 5353)),
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_dns_upstream() {
+        for value in [
+            "upstream = []",
+            "upstream = \"not-an-ip\"",
+            "upstream = [\"bad\"]",
+        ] {
+            let text = SAMPLE.replace(
+                "filter_aaaa = false",
+                &format!("filter_aaaa = false\n{value}"),
+            );
+            let error = ClientConfig::parse(&text).unwrap_err();
+            assert!(
+                error.to_string().contains("dns.upstream"),
+                "`{value}` should mention dns.upstream, got: {error:#}"
+            );
+        }
     }
 
     #[test]

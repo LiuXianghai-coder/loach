@@ -302,10 +302,11 @@ IMAP）会多等这段时间。
   向本地 DNS 解析，不读也不写服务端 DNS 缓存；本地解析失败时返回 `SERVFAIL`，
   而不是回退到服务端，避免被污染的服务端答案被用于直连。`dns.mode = "client"`
   时由系统解析器正常解析。
-- 本地解析依赖系统配置中至少一个非回环 DNS 服务器（例如路由器或公共 DNS）。
-  如果 `/etc/resolv.conf` 只有 `127.0.0.53` 这类本机 stub，物理网卡直连解析
-  不可用，这些域名会返回 `SERVFAIL`；请改用 `dns.mode = "client"` 或配置一个
-  外部 DNS。客户端无法判断本地 DNS 本身是否被污染，建议使用可信解析器。
+- 本地解析优先使用客户端 `[dns] upstream` 配置的解析器（通过物理网卡直接查询），
+  未配置时才使用系统配置中至少一个非回环 DNS 服务器（例如路由器或公共 DNS）。
+  如果 `/etc/resolv.conf` 只有 `127.0.0.53` 这类本机 stub 且未配置 `dns.upstream`，
+  物理网卡直连解析不可用，这些域名会返回 `SERVFAIL`。客户端无法判断本地 DNS
+  本身是否被污染，建议使用可信解析器，并让客户端与服务端使用相同的 `upstream`。
 - 只覆盖能识别域名的 HTTP/HTTPS TCP 连接。QUIC/HTTP3、ECH（加密 SNI）、ICMP
   以及非 HTTP/TLS 协议没有可用的域名信息，仍会经过 `loach-server`；需要按 IP
   直连的流量请写入 `route.exclude`。
@@ -328,9 +329,37 @@ filter_aaaa = true
 
 开启后，客户端会拦截发往 DNS 服务器的 UDP 查询，经隧道交给服务端；服务端使用
 自己的上游 DNS 解析并把原始响应返回，应用无感知。服务端的上游可通过
-`config/server.toml` 的 `[dns] upstream` 指定，缺省使用系统 resolv.conf 中所有
-可用地址作为回退：单次查询 1.5 秒超时会重试或切换到下一个上游，总预算 4.5 秒
-（小于客户端 5 秒的等待时间），避免某个解析器丢包/不可达时所有查询失败。
+`config/server.toml` 的 `[dns] upstream` 指定（支持单个地址或地址列表），缺省使用
+系统 resolv.conf 中所有可用地址作为回退：单次查询 2.5 秒超时会重试或切换到下一个
+上游，总预算 8 秒（小于客户端 10 秒的等待时间），避免某个解析器丢包/不可达时所有
+查询失败。
+
+### 客户端固定上游 DNS
+
+客户端也可以在 `[dns]` 中配置与服务端相同的 `upstream` 列表：
+
+```toml
+# config/client.toml
+[dns]
+mode = "server"
+upstream = ["223.5.5.5", "8.8.8.8"]
+```
+
+```toml
+# config/server.toml
+[dns]
+upstream = ["223.5.5.5", "8.8.8.8"]
+```
+
+两处格式一致（`ip`、`ip:port`、`[ipv6]:port`，支持单个字符串或字符串数组）。
+客户端自身的解析——`route.exclude_domains` 的直连解析、`capture.filter` 中的
+主机名、以及 `server.address` 为域名时的启动解析——都改为通过物理网卡直接查询
+配置的上游，不再读取宿主机的系统 DNS 配置；两端使用相同列表时，直连域名与服务端
+解析到的地址保持一致。未配置 `upstream` 时客户端沿用系统 DNS 行为。
+
+注意：该配置只影响客户端自身发起的解析，不会改变系统应用（如 Chrome）向哪个
+DNS 服务器发查询；`dns.mode = "server"` 下应用 DNS 查询仍需通过 TUN 拦截，Linux
+上 `127.0.0.53` stub 的绕过问题仍由 `dns.manage_resolver` 控制。
 
 > **Linux 系统 resolver**：`127.0.0.53`（systemd-resolved stub）、IPv6 与链路
 > 本地 DNS 服务器不会经过 TUN；浏览器通常会同时向多个 nameserver 查询并采用

@@ -16,7 +16,7 @@
 
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -344,20 +344,31 @@ impl Filter {
     /// 把表达式中的 `host <hostname>` 解析成地址列表。
     ///
     /// 必须在安装 TUN 路由之前调用，否则本地 DNS 查询可能被送进 TUN。
-    /// 与 tcpdump 一样，只在启动时解析一次。
-    pub async fn resolve_hostnames(self) -> Result<Self> {
+    /// 与 tcpdump 一样，只在启动时解析一次。配置了 `dns.upstream` 时使用
+    /// 指定的上游解析器，避免依赖系统 DNS 配置。
+    pub async fn resolve_hostnames(self, upstreams: Option<&[SocketAddr]>) -> Result<Self> {
         match self {
             Filter::Host { direction, target } => {
                 let target = match target {
                     HostTarget::Addresses(addresses) => HostTarget::Addresses(addresses),
                     HostTarget::Name(name) => {
-                        let resolved = timeout(
-                            HOST_RESOLVE_TIMEOUT,
-                            tokio::net::lookup_host((name.as_str(), 0)),
-                        )
-                        .await
-                        .with_context(|| format!("解析 capture host `{name}` 超时"))?
-                        .with_context(|| format!("无法解析 capture host `{name}`"))?;
+                        let resolved = match upstreams {
+                            Some(upstreams) => timeout(
+                                HOST_RESOLVE_TIMEOUT,
+                                super::dns::resolve_with_upstreams(&name, 0, upstreams),
+                            )
+                            .await
+                            .with_context(|| format!("解析 capture host `{name}` 超时"))?
+                            .with_context(|| format!("无法解析 capture host `{name}`"))?,
+                            None => timeout(
+                                HOST_RESOLVE_TIMEOUT,
+                                tokio::net::lookup_host((name.as_str(), 0)),
+                            )
+                            .await
+                            .with_context(|| format!("解析 capture host `{name}` 超时"))?
+                            .with_context(|| format!("无法解析 capture host `{name}`"))?
+                            .collect(),
+                        };
                         let mut addresses: Vec<IpAddr> = Vec::new();
                         for address in resolved {
                             if !addresses.contains(&address.ip()) {
@@ -373,17 +384,17 @@ impl Filter {
                 Ok(Filter::Host { direction, target })
             }
             Filter::And(left, right) => {
-                let left = Box::pin(left.resolve_hostnames()).await?;
-                let right = Box::pin(right.resolve_hostnames()).await?;
+                let left = Box::pin(left.resolve_hostnames(upstreams)).await?;
+                let right = Box::pin(right.resolve_hostnames(upstreams)).await?;
                 Ok(Filter::And(Box::new(left), Box::new(right)))
             }
             Filter::Or(left, right) => {
-                let left = Box::pin(left.resolve_hostnames()).await?;
-                let right = Box::pin(right.resolve_hostnames()).await?;
+                let left = Box::pin(left.resolve_hostnames(upstreams)).await?;
+                let right = Box::pin(right.resolve_hostnames(upstreams)).await?;
                 Ok(Filter::Or(Box::new(left), Box::new(right)))
             }
             Filter::Not(inner) => {
-                let inner = Box::pin(inner.resolve_hostnames()).await?;
+                let inner = Box::pin(inner.resolve_hostnames(upstreams)).await?;
                 Ok(Filter::Not(Box::new(inner)))
             }
             other => Ok(other),
@@ -1623,7 +1634,7 @@ mod tests {
     async fn resolves_hostname_targets() {
         let resolved = Filter::parse("src host localhost")
             .unwrap()
-            .resolve_hostnames()
+            .resolve_hostnames(None)
             .await
             .unwrap();
         match resolved {
@@ -1677,7 +1688,7 @@ mod tests {
     async fn resolves_nested_expressions() {
         let filter = Filter::parse("tcp and (src host 10.0.0.1 or dst host 93.184.216.34)")
             .unwrap()
-            .resolve_hostnames()
+            .resolve_hostnames(None)
             .await
             .unwrap();
         assert!(filter.matches(&packet_context(

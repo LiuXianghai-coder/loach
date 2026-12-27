@@ -3,7 +3,10 @@
 //! 客户端用它判断哪些 DNS 服务器需要绕过 TUN；服务端用它选择
 //! 替客户端解析 DNS 时使用的上游服务器。
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Deserializer};
 
 /// DNS 报文头长度。
 const HEADER_LEN: usize = 12;
@@ -40,6 +43,57 @@ pub fn parse_nameservers(text: &str) -> Vec<IpAddr> {
         }
     }
     servers
+}
+
+/// 解析单个上游 DNS 地址：`ip`、`ip:port` 或 `[ipv6]:port`。
+pub fn parse_upstream(value: &str) -> Result<SocketAddr> {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let ip: IpAddr = value
+        .parse()
+        .with_context(|| format!("invalid dns.upstream `{value}`"))?;
+    Ok(SocketAddr::new(ip, 53))
+}
+
+/// 解析上游 DNS 地址列表并去重，保持原有顺序。
+///
+/// 空列表视为配置错误，避免客户端/服务端在无上游时静默失败。
+pub fn parse_upstreams(values: &[String]) -> Result<Vec<SocketAddr>> {
+    if values.is_empty() {
+        bail!("dns.upstream must contain at least one address");
+    }
+    let mut result: Vec<SocketAddr> = Vec::new();
+    for value in values {
+        let addr = parse_upstream(value)?;
+        if !result.contains(&addr) {
+            result.push(addr);
+        }
+    }
+    Ok(result)
+}
+
+/// 反序列化 `dns.upstream`：兼容单个字符串和字符串数组两种写法。
+///
+/// 服务端与客户端共用该格式，便于两端配置完全相同的上游解析器。
+pub fn deserialize_upstream_list<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    let spec = OneOrMany::deserialize(deserializer)?;
+    Ok(Some(match spec {
+        OneOrMany::One(value) => vec![value],
+        OneOrMany::Many(values) => values,
+    }))
 }
 
 /// 读取系统中配置的 DNS 服务器地址（去重、保持顺序）。
@@ -200,6 +254,59 @@ fn skip_name(message: &[u8], mut offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_upstream_forms() {
+        assert_eq!(
+            parse_upstream("1.1.1.1").unwrap(),
+            SocketAddr::from(([1, 1, 1, 1], 53))
+        );
+        assert_eq!(
+            parse_upstream("1.1.1.1:5353").unwrap(),
+            SocketAddr::from(([1, 1, 1, 1], 5353))
+        );
+        assert_eq!(
+            parse_upstream("[::1]:53").unwrap(),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 53))
+        );
+        assert!(parse_upstream("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn parses_and_deduplicates_upstream_list() {
+        let values = vec![
+            "1.1.1.1".to_owned(),
+            "8.8.8.8:5353".to_owned(),
+            "1.1.1.1:53".to_owned(),
+        ];
+        assert_eq!(
+            parse_upstreams(&values).unwrap(),
+            vec![
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+                SocketAddr::from(([8, 8, 8, 8], 5353)),
+            ]
+        );
+        assert!(parse_upstreams(&[]).is_err());
+        assert!(parse_upstreams(&["bad".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn deserializes_upstream_string_or_list() {
+        #[derive(Deserialize)]
+        struct Config {
+            #[serde(default, deserialize_with = "deserialize_upstream_list")]
+            upstream: Option<Vec<String>>,
+        }
+        let single: Config = toml::from_str("upstream = \"1.1.1.1\"").unwrap();
+        assert_eq!(single.upstream, Some(vec!["1.1.1.1".to_owned()]));
+        let list: Config = toml::from_str("upstream = [\"1.1.1.1\", \"8.8.8.8\"]").unwrap();
+        assert_eq!(
+            list.upstream,
+            Some(vec!["1.1.1.1".to_owned(), "8.8.8.8".to_owned()])
+        );
+        let absent: Config = toml::from_str("").unwrap();
+        assert_eq!(absent.upstream, None);
+    }
 
     #[test]
     fn parses_nameservers_from_resolv_conf() {

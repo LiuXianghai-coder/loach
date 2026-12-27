@@ -54,8 +54,14 @@ async fn main() -> Result<()> {
 }
 
 fn init_tracing(color: ColorChoice) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(value) if !value.trim().is_empty() => {
+            let value = loach_common::cli::extend_rust_log_with_plugin(&value);
+            tracing_subscriber::EnvFilter::try_new(value)
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+        }
+        _ => tracing_subscriber::EnvFilter::new("info"),
+    };
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_timer(ChronoLocal::rfc_3339())

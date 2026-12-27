@@ -135,6 +135,23 @@ pub enum CliError {
     Help,
 }
 
+/// 在显式设置的 `RUST_LOG` 中补充插件日志过滤指令。
+///
+/// 常见启动方式是 `RUST_LOG=loach_client=info` / `RUST_LOG=loach_server=info`，
+/// 这种按模块过滤的写法会把插件 crate（`loach_plugin`）的日志全部过滤掉。
+/// 若用户尚未指定 `loach_plugin`，自动追加 `loach_plugin=info`，保证插件
+/// 启动与监测日志可见。
+pub fn extend_rust_log_with_plugin(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return "loach_plugin=info".to_owned();
+    }
+    if value.contains("loach_plugin") {
+        return value.to_owned();
+    }
+    format!("{value},loach_plugin=info")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +235,17 @@ mod tests {
     fn ansi_follows_explicit_choice() {
         assert!(ColorChoice::Always.ansi());
         assert!(!ColorChoice::Never.ansi());
+    }
+    #[test]
+    fn extends_rust_log_with_plugin_directive() {
+        assert_eq!(
+            extend_rust_log_with_plugin("loach_client=info"),
+            "loach_client=info,loach_plugin=info"
+        );
+        assert_eq!(
+            extend_rust_log_with_plugin("loach_plugin=debug"),
+            "loach_plugin=debug"
+        );
+        assert_eq!(extend_rust_log_with_plugin("  "), "loach_plugin=info");
     }
 }

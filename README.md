@@ -564,6 +564,11 @@ Monitor 探测会话使用现有 HMAC 握手鉴权，服务端未开启该插件
 单次测速最大 64 MiB，可通过 `upload_kb` / `download_kb` 设为 0 关闭某一方向，
 避免影响正常代理流量。
 
+使用 `RUST_LOG=loach_client=info` 或 `RUST_LOG=loach_server=info` 按模块过滤日志时，
+程序会自动补充 `loach_plugin=info`，无需手动添加即可看到插件启动和监测日志。
+客户端与服务端都需要更新到支持 `TargetAddr::Monitor` 的版本，并同时开启
+`[plugins.monitor] enabled = true`；若全部 ping 失败，日志会给出对应提示。
+
 # 性能调优
 - **TUN MTU 建议设为 9000**。TUN 是本地虚拟接口，报文不会直接进入物理链路；
   较大的 MTU 能让本地应用与用户态协议栈之间使用更大的 TCP 段，显著减少每包

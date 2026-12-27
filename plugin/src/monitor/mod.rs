@@ -304,7 +304,14 @@ async fn run_loop(inner: Arc<MonitorInner>, shutdown: CancellationToken) {
                 if let Ok(mut latest) = inner.latest.write() {
                     *latest = Some(report.clone());
                 }
-                info!(target: "loach_plugin::monitor", "monitor: {report}");
+                if report.loss_pct >= 100.0 {
+                    warn!(
+                        target: "loach_plugin::monitor",
+                        "monitor: {report}（全部 ping 失败，请确认 loach-server 已更新并启用 [plugins.monitor] enabled = true）"
+                    );
+                } else {
+                    info!(target: "loach_plugin::monitor", "monitor: {report}");
+                }
             }
         }
     }

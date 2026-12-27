@@ -1,6 +1,6 @@
 # loach-server Debian 打包与安装
 
-本文档说明如何把 `loach-server` 打包为 `loach-server-${version}.deb`，以及安装后如何配置路径、作为 systemd 服务运行和验证安装结果。
+本文档说明如何把 `loach-server` 打包为 `loach-server-${os}-${arch}-${version}.deb`，以及安装后如何配置路径、作为 systemd 服务运行和验证安装结果。
 
 ## 目录结构
 
@@ -26,7 +26,13 @@ packaging/
 ./packaging/build-deb.sh
 ```
 
-构建产物位于仓库根目录，文件名格式为 `loach-server-${version}.deb`。
+构建产物位于仓库根目录，文件名格式为 `loach-server-${os}-${arch}-${version}.deb`：
+
+- `${os}`：操作系统类型，取自 `uname -s` 的小写形式（如 `linux`）；
+- `${arch}`：CPU 架构，取自 `dpkg --print-architecture`（如 `amd64`、`arm64`）；
+- `${version}`：版本号。
+
+例如：`loach-server-linux-amd64-1.0.0.deb`。
 
 版本号按以下优先级确定：
 
@@ -60,13 +66,13 @@ VERSION=1.0.0 OUTPUT_DIR=dist ./packaging/build-deb.sh
 ### 使用 apt 安装（推荐）
 
 ```bash
-sudo apt install ./loach-server-1.0.0.deb
+sudo apt install ./loach-server-linux-amd64-1.0.0.deb
 ```
 
 ### 使用 dpkg 安装
 
 ```bash
-sudo dpkg -i loach-server-1.0.0.deb
+sudo dpkg -i loach-server-linux-amd64-1.0.0.deb
 # 如提示缺少依赖：
 sudo apt-get install -f
 ```
@@ -124,7 +130,7 @@ sudo systemctl disable loach-server
 
 ## 升级与卸载
 
-- **升级**：重新构建并 `sudo apt install ./loach-server-<new>.deb`。`postinst` 仅在服务原本运行时重启服务，不会覆盖手动停止状态；已有配置文件保持不变。
+- **升级**：重新构建并 `sudo apt install ./loach-server-<os>-<arch>-<new-version>.deb`。`postinst` 仅在服务原本运行时重启服务，不会覆盖手动停止状态；已有配置文件保持不变。
 - **卸载（保留配置）**：
 
   ```bash
@@ -166,7 +172,7 @@ docker run -d --name loach-test \
   --privileged \
   --cgroupns=host \
   -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-  -v "$PWD/loach-server-1.0.0.deb:/tmp/loach-server.deb:ro" \
+  -v "$PWD/loach-server-linux-amd64-1.0.0.deb:/tmp/loach-server.deb:ro" \
   loach-systemd-test /sbin/init
 
 docker exec -it loach-test bash

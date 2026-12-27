@@ -119,7 +119,7 @@ cargo run -p loach-client -- config/client.toml
 
 # Debian 打包（loach-server）
 > 完整的安装流程、服务管理、升级/卸载与 Ubuntu Docker 容器验证步骤见 [`packaging/README.md`](packaging/README.md)。
-仓库提供 `packaging/build-deb.sh`，可将 `loach-server` 打包为 `loach-server-${version}.deb`：
+仓库提供 `packaging/build-deb.sh`，可将 `loach-server` 打包为 `loach-server-${os}-${arch}-${version}.deb`（如 `loach-server-linux-amd64-1.0.0.deb`）：
 
 ```bash
 # 版本号优先级：VERSION 环境变量 > 当前提交上的 v* 标签 > workspace Cargo.toml
@@ -131,9 +131,9 @@ VERSION=1.0.0 OUTPUT_DIR=dist ./packaging/build-deb.sh
 安装（需要 root）：
 
 ```bash
-sudo apt install ./loach-server-1.0.0.deb
+sudo apt install ./loach-server-linux-amd64-1.0.0.deb
 # 或
-sudo dpkg -i loach-server-1.0.0.deb
+sudo dpkg -i loach-server-linux-amd64-1.0.0.deb
 ```
 
 安装过程通过 debconf 交互：

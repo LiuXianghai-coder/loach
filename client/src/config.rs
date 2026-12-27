@@ -5,6 +5,7 @@ use loach_common::{
     mux::{DEFAULT_MUX_CONNECTIONS, DEFAULT_MUX_STREAMS, MAX_MUX_CONNECTIONS, MAX_MUX_STREAMS},
     protocol::TargetAddr,
 };
+use loach_plugin::config::PluginsConfig;
 use serde::Deserialize;
 use std::fmt::{Display, Formatter};
 use std::{
@@ -43,6 +44,8 @@ pub struct ClientConfig {
     pub tls: TlsConfig,
     #[serde(default)]
     pub capture: CaptureConfig,
+    #[serde(default)]
+    pub plugins: PluginsConfig,
 }
 
 impl Display for ClientConfig {
@@ -344,6 +347,7 @@ impl ClientConfig {
                 self.mux.max_streams
             );
         }
+        self.plugins.validate().context("invalid plugins")?;
         if self.tls.enabled {
             match self.tls.server_cert.as_deref() {
                 Some(path) if !path.trim().is_empty() => {}
@@ -638,6 +642,20 @@ exclude_domains = ["{long_label}.com"]"#
     }
 
     #[test]
+    fn parses_plugins_config() {
+        let text = format!(
+            "{SAMPLE}\n[plugins.monitor]\nenabled = true\ninterval_secs = 30\nlisten = \"127.0.0.1:9090\"\n"
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert!(config.plugins.monitor.enabled);
+        assert_eq!(config.plugins.monitor.interval_secs, 30);
+        assert_eq!(
+            config.plugins.monitor.listen.as_deref(),
+            Some("127.0.0.1:9090")
+        );
+    }
+
+    #[test]
     fn parses_capture_filter() {
         let text =
             format!("{SAMPLE}\n[capture]\nfilter = \"tcp and port 443\"\nper_packet = true\n");
@@ -675,6 +693,7 @@ address = "10.88.0.1/24"
         assert_eq!(config.dns, DnsConfig::default());
         assert_eq!(config.mux, MuxConfig::default());
         assert_eq!(config.capture, CaptureConfig::default());
+        assert_eq!(config.plugins, PluginsConfig::default());
     }
 
     #[test]

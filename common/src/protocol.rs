@@ -83,6 +83,7 @@ const ADDR_ICMPV6: u8 = 0x05;
 const ADDR_DNS: u8 = 0x06;
 const ADDR_UDPV4: u8 = 0x07;
 const ADDR_UDPV6: u8 = 0x08;
+const ADDR_MONITOR: u8 = 0x09;
 
 /// 代理目标地址。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -99,6 +100,8 @@ pub enum TargetAddr {
     Dns,
     /// UDP 目标地址与端口。
     Udp(SocketAddr),
+    /// 插件监控探测会话（由服务端 Monitor 插件处理）。
+    Monitor,
 }
 
 impl TargetAddr {
@@ -108,7 +111,7 @@ impl TargetAddr {
             TargetAddr::Ipv4(_, port) | TargetAddr::Ipv6(_, port) => *port,
             TargetAddr::Domain { port, .. } => *port,
             TargetAddr::Udp(addr) => addr.port(),
-            TargetAddr::Icmp(_) | TargetAddr::Dns => 0,
+            TargetAddr::Icmp(_) | TargetAddr::Dns | TargetAddr::Monitor => 0,
         }
     }
 
@@ -149,6 +152,7 @@ impl TargetAddr {
                 }
             },
             TargetAddr::Dns => dst.put_u8(ADDR_DNS),
+            TargetAddr::Monitor => dst.put_u8(ADDR_MONITOR),
             TargetAddr::Udp(addr) => {
                 validate_port(addr.port())?;
                 match addr {
@@ -206,6 +210,7 @@ impl TargetAddr {
                 Ok(TargetAddr::Icmp(IpAddr::V6(Ipv6Addr::from(octets))))
             }
             ADDR_DNS => Ok(TargetAddr::Dns),
+            ADDR_MONITOR => Ok(TargetAddr::Monitor),
             ADDR_UDPV4 => {
                 let octets = take_array::<4>(src)?;
                 let port = take_u16(src)?;
@@ -246,6 +251,9 @@ impl FromStr for TargetAddr {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         if value == "dns" || value == "dns://" {
             return Ok(TargetAddr::Dns);
+        }
+        if value == "monitor" || value == "monitor://" {
+            return Ok(TargetAddr::Monitor);
         }
 
         if let Some(rest) = value.strip_prefix("udp://") {
@@ -300,6 +308,7 @@ impl fmt::Display for TargetAddr {
                 IpAddr::V6(ip) => write!(f, "icmp://[{ip}]"),
             },
             TargetAddr::Dns => write!(f, "dns://"),
+            TargetAddr::Monitor => write!(f, "monitor://"),
             TargetAddr::Udp(addr) => write!(f, "udp://{addr}"),
         }
     }
@@ -590,6 +599,21 @@ mod tests {
         assert_eq!("dns".parse::<TargetAddr>().unwrap(), TargetAddr::Dns);
         assert_eq!(TargetAddr::Dns.to_string(), "dns://");
         assert_eq!(TargetAddr::Dns.port(), 0);
+    }
+
+    #[test]
+    fn monitor_target_roundtrip() {
+        assert_eq!(decode_target(&TargetAddr::Monitor), TargetAddr::Monitor);
+        assert_eq!(
+            "monitor://".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Monitor
+        );
+        assert_eq!(
+            "monitor".parse::<TargetAddr>().unwrap(),
+            TargetAddr::Monitor
+        );
+        assert_eq!(TargetAddr::Monitor.to_string(), "monitor://");
+        assert_eq!(TargetAddr::Monitor.port(), 0);
     }
 
     #[test]

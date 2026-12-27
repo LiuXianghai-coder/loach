@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["common", "client", "server"]
+members = ["common", "client", "server", "plugin"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 loach-common = { path = "common" }
+loach-plugin = { path = "plugin" }
 
 anyhow = "1"
 bytes = "1"

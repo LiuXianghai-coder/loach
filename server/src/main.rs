@@ -116,6 +116,11 @@ async fn run(config: ServerConfig) -> Result<()> {
     };
     let tls = server_tls(&config)?;
 
+    let monitor_enabled = config.plugins.monitor.enabled;
+    if monitor_enabled {
+        loach_plugin::monitor::server::mark_started();
+        info!("Monitor 插件已启用");
+    }
     let context = SessionContext {
         authenticator,
         connect_timeout: Duration::from_secs(config.timeout.connect_secs),
@@ -129,6 +134,7 @@ async fn run(config: ServerConfig) -> Result<()> {
             config.server.replay_cache_max_entries,
         )),
         tls,
+        monitor_enabled,
     };
     serve(
         listener,
@@ -192,6 +198,8 @@ struct SessionContext {
     replay: Arc<session::ReplayGuard>,
     /// TLS 传输加密；`None` 表示明文传输。
     tls: Option<TlsAcceptor>,
+    /// 是否启用 Monitor 插件处理 `TargetAddr::Monitor` 会话。
+    monitor_enabled: bool,
 }
 
 impl SessionContext {
@@ -601,6 +609,26 @@ where
                 .await
                 .with_context(|| format!("udp session failed for {peer}"));
         }
+        TargetAddr::Monitor => {
+            if !context.monitor_enabled {
+                debug!(%peer, "Monitor 插件未启用，拒绝探测会话");
+                let _ = framed.send(Message::Close).await;
+                return Ok(());
+            }
+            context
+                .authenticate(&handshake)
+                .with_context(|| format!("failed to establish session for {peer}"))?;
+            let Some(_permit) =
+                acquire_session_slot(&context.limiter, context.connect_timeout, peer).await
+            else {
+                let _ = framed.send(Message::Close).await;
+                return Ok(());
+            };
+            debug!(%peer, "Monitor 会话已建立");
+            return loach_plugin::monitor::server::handle(framed)
+                .await
+                .with_context(|| format!("monitor session failed for {peer}"));
+        }
         _ => {}
     }
 
@@ -787,6 +815,7 @@ mod tests {
             capabilities: MuxCapabilities::none().with_ipv6(),
             replay: Arc::new(session::ReplayGuard::new(Duration::from_secs(60), 1024)),
             tls: None,
+            monitor_enabled: false,
         }
     }
 

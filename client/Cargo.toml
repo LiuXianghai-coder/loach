@@ -10,6 +10,7 @@ bytes.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 loach-common.workspace = true
+loach-plugin.workspace = true
 netstack-smoltcp.workspace = true
 serde.workspace = true
 socket2 = { workspace = true, features = ["all"] }

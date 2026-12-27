@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use loach_common::mux::{DEFAULT_MUX_STREAMS, MAX_MUX_STREAMS};
+use loach_plugin::config::PluginsConfig;
 use serde::Deserialize;
 
 const DEFAULT_CONNECT_SECS: u64 = 10;
@@ -43,6 +44,8 @@ pub struct ServerConfig {
     pub dns: DnsConfig,
     #[serde(default)]
     pub tls: TlsConfig,
+    #[serde(default)]
+    pub plugins: PluginsConfig,
 }
 
 /// TLS 传输加密配置。
@@ -238,6 +241,7 @@ impl ServerConfig {
         if let Some(upstream) = &self.dns.upstream {
             loach_common::dns::parse_upstreams(upstream)?;
         }
+        self.plugins.validate().context("invalid plugins")?;
         if self.tls.enabled {
             if self
                 .tls
@@ -487,6 +491,13 @@ upstream = "1.1.1.1:53"
                 "`{field} = {value}` should be rejected with `{expected}`"
             );
         }
+    }
+
+    #[test]
+    fn parses_plugins_config() {
+        let text = format!("{SAMPLE}\n[plugins.monitor]\nenabled = true\n");
+        let config = ServerConfig::parse(&text).unwrap();
+        assert!(config.plugins.monitor.enabled);
     }
 
     #[test]

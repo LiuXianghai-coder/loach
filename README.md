@@ -38,6 +38,12 @@ loach/
 │       │   ├── packet.rs       # IP/UDP 校验和等报文工具
 │       │   └── tproxy.rs       # (方案B) Linux 透明代理与 SO_ORIGINAL_DST 提取
 │       └── tunnel.rs           # 与 Server 建立连接、握手与隧道转发
+├── plugin/                     # 可选插件框架与内置插件（Monitor 链路监测）
+│   ├── Cargo.toml
+│   └── src/
+│       ├── lib.rs              # Plugin trait 与插件注册表
+│       ├── config.rs           # [plugins.monitor] 配置解析与校验
+│       └── monitor/            # Monitor 插件：RTT/抖动/丢包/上下行吞吐探测
 └── server/                     # 服务端二进制程序（运行在远程代理服务器）
     ├── Cargo.toml
     └── src/
@@ -517,6 +523,47 @@ filter = "tcp and port 443 and process curl and domain example.com"
   QUIC long header、SSH 端口）。
 - 过滤只影响日志，不改变哪些流量被代理。
 
+# 插件与链路监测
+
+项目内置可选的插件框架（`loach-plugin`），核心转发逻辑不依赖具体插件；
+插件在独立 task 中运行，启动失败或运行出错只记录告警，不影响代理转发。
+当前内置 **Monitor** 插件，用于周期测量客户端与服务端之间的隧道链路质量：
+
+- RTT 最小值 / 平均值 / 最大值、抖动与丢包率（通过 `TargetAddr::Monitor`
+  独立 stream 上的 Ping/回显测量）
+- 上行与下行吞吐（按配置数据量在隧道内发送/接收并计时）
+- 服务端进程 uptime 信息
+
+客户端配置（默认关闭，开启后会占用少量隧道带宽）：
+
+```toml
+[plugins.monitor]
+enabled = true
+interval_secs = 60
+ping_count = 5
+upload_kb = 256
+download_kb = 512
+# 可选：本地只读指标接口，GET /metrics 返回最近一次探测的 JSON
+# listen = "127.0.0.1:9090"
+```
+
+服务端配置（客户端启用时必须同时开启）：
+
+```toml
+[plugins.monitor]
+enabled = true
+```
+
+每轮探测结果以 info 级别日志输出：
+
+```text
+monitor: rtt_min=23.1ms rtt_avg=28.4ms rtt_max=41.2ms jitter=5.3ms loss=0.0% upload=12.4Mbps download=38.7Mbps
+```
+
+Monitor 探测会话使用现有 HMAC 握手鉴权，服务端未开启该插件时会关闭会话；
+单次测速最大 64 MiB，可通过 `upload_kb` / `download_kb` 设为 0 关闭某一方向，
+避免影响正常代理流量。
+
 # 性能调优
 - **TUN MTU 建议设为 9000**。TUN 是本地虚拟接口，报文不会直接进入物理链路；
   较大的 MTU 能让本地应用与用户态协议栈之间使用更大的 TCP 段，显著减少每包
@@ -603,3 +650,4 @@ NO_COLOR=1 ./target/debug/loach-client config/client.toml
 - [ ] 客户端 Linux 透明代理拦截（`interceptor::tproxy`）
 - [x] TLS 传输加密（每条 mux 连接一条 TLS 会话，yamux 运行在 TLS 内；客户端固定服务端证书）
 - [x] 握手 token 加入时间戳 / nonce 防重放
+- [x] 可选插件框架与 Monitor 链路监测插件（RTT/抖动/丢包/上下行吞吐）

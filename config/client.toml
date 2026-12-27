@@ -93,3 +93,17 @@ mode = "client"
 # filter = "tcp and port 443 and (process curl or domain example.com)"
 # 设为 true 时每条命中包都输出 info（大流量时会明显增加日志开销）。
 # per_packet = false
+
+[plugins.monitor]
+# 可选插件：周期测量客户端与服务端之间的 RTT、抖动、丢包率与上下行吞吐。
+# 默认关闭；启用后会占用少量隧道带宽，请按链路情况调整数据量与间隔。
+# enabled = true
+# 探测间隔（秒）
+# interval_secs = 60
+# 每轮 Ping 次数（1-100）
+# ping_count = 5
+# 上行/下行测速数据量（KiB，0 表示不测该方向，最大 65536）
+# upload_kb = 256
+# download_kb = 512
+# 可选：本地只读指标接口，GET /metrics 返回最近一次探测的 JSON
+# listen = "127.0.0.1:9090"

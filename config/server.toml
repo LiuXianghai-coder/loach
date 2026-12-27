@@ -45,3 +45,7 @@ idle_secs = 300
 # 服务端证书链（PEM）与私钥（PEM，未加密）。私钥权限建议设为 600。
 # cert = "config/server.crt"
 # key = "config/server.key"
+
+[plugins.monitor]
+# 是否在服务端启用 Monitor 探测会话处理；客户端启用 Monitor 插件时必须同时开启。
+# enabled = true

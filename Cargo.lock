@@ -550,6 +550,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "loach-common",
+ "loach-plugin",
  "netstack-smoltcp",
  "serde",
  "socket2",
@@ -589,6 +590,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "loach-plugin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "futures-util",
+ "loach-common",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "loach-server"
 version = "0.1.0"
 dependencies = [
@@ -596,6 +613,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "loach-common",
+ "loach-plugin",
  "serde",
  "socket2",
  "tempfile",

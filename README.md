@@ -86,8 +86,12 @@ cargo test --workspace
 # 启动服务端（默认读取 config/server.toml）
 cargo run -p loach-server -- config/server.toml
 
-# 启动客户端（默认读取 config/client.toml）
+# 启动客户端（显式指定配置文件；示例配置位于 config/client.toml）
 cargo run -p loach-client -- config/client.toml
+
+# 未指定配置文件时，默认查找当前目录下的 loach_client.toml
+# 若当前目录下也不存在该文件，客户端会提示用户指定配置文件并退出
+cargo run -p loach-client
 ```
 
 > 客户端需要创建 TUN 虚拟网卡并修改系统路由，Linux 下请使用 root 运行

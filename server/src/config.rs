@@ -66,8 +66,9 @@ pub struct TlsConfig {
 pub struct DnsConfig {
     /// 上游 DNS 服务器列表，每项格式为 `ip:port` 或 `ip`（默认端口 53）。
     ///
-    /// 支持单个字符串或字符串数组；与客户端 `[dns] upstream` 使用相同格式，
-    /// 建议两端配置相同的上游列表，保证客户端与服务端解析结果一致。
+    /// 支持单个字符串或字符串数组。该列表只需要服务端可达，不要求客户端
+    /// 能直接访问；客户端可通过 `dns.direct_resolve = "server"` 经隧道
+    /// 复用此上游解析直连域名。
     /// 不配置时依次使用系统 `/etc/resolv.conf` 中所有可用的地址作为回退。
     #[serde(
         default,

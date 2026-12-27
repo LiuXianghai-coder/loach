@@ -73,9 +73,9 @@ pub fn parse_upstreams(values: &[String]) -> Result<Vec<SocketAddr>> {
     Ok(result)
 }
 
-/// 反序列化 `dns.upstream`：兼容单个字符串和字符串数组两种写法。
+/// 反序列化 DNS 上游配置：兼容单个字符串和字符串数组两种写法。
 ///
-/// 服务端与客户端共用该格式，便于两端配置完全相同的上游解析器。
+/// 服务端 `[dns] upstream` 与客户端 `[dns] local_upstream` 共用该格式。
 pub fn deserialize_upstream_list<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<String>>, D::Error>

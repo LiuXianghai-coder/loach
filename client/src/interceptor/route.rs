@@ -63,10 +63,10 @@ pub(super) struct InstalledRoutes {
     pub(super) guard: RouteGuard,
     /// 物理网卡信息，用于 exclude_domains 命中后的直连连接。
     pub(super) direct_devices: DirectDevices,
-    /// 可在物理网卡上直接使用的上游 DNS（地址 + 网卡名）。
+    /// 可在物理网卡上直接使用的本地上游 DNS（地址 + 网卡名）。
     ///
-    /// 优先使用客户端配置的 `dns.upstream`，未配置时使用系统 DNS 服务器。
-    /// 必须在安装 TUN 路由之前采集；为空表示无法直接查询。
+    /// 优先使用客户端配置的 `dns.local_upstream`，未配置时使用系统 DNS
+    /// 服务器。必须在安装 TUN 路由之前采集；为空表示无法直接查询。
     pub(super) dns_upstreams: Vec<(SocketAddr, String)>,
     /// TUN 是否具备可用的 IPv6 地址。
     ///
@@ -249,10 +249,10 @@ fn install_linux(
     // TUN 的路由，拿不到物理网卡与下一跳。
     let physical_v4 = physical_route(Family::V4, server_addrs);
     let physical_v6 = physical_route(Family::V6, server_addrs);
-    let configured_dns = match config.dns.upstream_addrs() {
+    let configured_dns = match config.dns.local_upstream_addrs() {
         Ok(upstreams) => upstreams,
         Err(error) => {
-            warn!(%error, "dns.upstream 无效，回退到系统 DNS");
+            warn!(%error, "dns.local_upstream 无效，回退到系统 DNS");
             None
         }
     };
@@ -344,12 +344,7 @@ fn install_linux(
         DnsMode::Client => {
             install_dns_bypass_routes(&mut guard, &config.route.cidrs, &covered_server_addrs)
         }
-        DnsMode::Server => install_dns_capture_routes(
-            &mut guard,
-            server_addrs,
-            ipv6_ready,
-            configured_dns.as_deref(),
-        ),
+        DnsMode::Server => install_dns_capture_routes(&mut guard, server_addrs, ipv6_ready),
     }
 
     // 4. 安装 TUN 路由；被 exclude 完全覆盖的网段不添加。
@@ -423,8 +418,8 @@ fn physical_route(family: Family, server_addrs: &[IpAddr]) -> Option<CurrentRout
 
 /// 采集可以在物理网卡上直接查询的上游 DNS。
 ///
-/// `configured` 为客户端显式配置的 `dns.upstream`；未配置时使用系统 DNS
-/// 服务器。必须在安装 TUN 路由之前调用：`dns.mode = "server"` 之后 DNS
+/// `configured` 为客户端显式配置的 `dns.local_upstream`；未配置时使用系统
+/// DNS 服务器。必须在安装 TUN 路由之前调用：`dns.mode = "server"` 之后 DNS
 /// 服务器已被路由进 TUN，`ip route get` 只会返回 TUN 网卡。跳过本机、
 /// 链路本地和未指定地址，它们无法通过物理网卡直接访问。
 #[cfg(target_os = "linux")]
@@ -528,20 +523,8 @@ fn install_dns_bypass_routes(
 
 /// 服务端解析模式：把 DNS 服务器路由进 TUN，让客户端拦截查询。
 #[cfg(target_os = "linux")]
-fn install_dns_capture_routes(
-    guard: &mut RouteGuard,
-    server_addrs: &[IpAddr],
-    ipv6_ready: bool,
-    configured: Option<&[SocketAddr]>,
-) {
-    let mut dns_servers: Vec<IpAddr> = loach_common::dns::system_nameservers();
-    for server in configured.unwrap_or(&[]) {
-        // 只有标准 DNS 端口才能被 UDP:53 拦截逻辑识别。
-        if server.port() == 53 && !dns_servers.contains(&server.ip()) {
-            dns_servers.push(server.ip());
-        }
-    }
-    for addr in dns_servers {
+fn install_dns_capture_routes(guard: &mut RouteGuard, server_addrs: &[IpAddr], ipv6_ready: bool) {
+    for addr in loach_common::dns::system_nameservers() {
         if addr.is_loopback() || addr.is_unspecified() || is_link_local(addr) {
             debug!(%addr, "跳过本机/链路本地的 DNS 服务器");
             continue;

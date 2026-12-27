@@ -118,6 +118,7 @@ cargo run -p loach-client -- config/client.toml
 > 指定需要直连的域名（见下文「域名直连」）。
 
 # Debian 打包（loach-server）
+> 完整的安装流程、服务管理、升级/卸载与 Ubuntu Docker 容器验证步骤见 [`packaging/README.md`](packaging/README.md)。
 仓库提供 `packaging/build-deb.sh`，可将 `loach-server` 打包为 `loach-server-${version}.deb`：
 
 ```bash

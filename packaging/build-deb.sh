@@ -19,11 +19,12 @@ if [ -z "$version" ]; then
     exit 1
 fi
 
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
 architecture=$(dpkg --print-architecture)
 output_dir=${OUTPUT_DIR:-$repo_root}
-output="$output_dir/loach-server-${version}.deb"
+output="$output_dir/loach-server-${os}-${architecture}-${version}.deb"
 
-echo "==> 构建 loach-server ${version} (${architecture})"
+echo "==> 构建 loach-server ${version} (${os}-${architecture})"
 cargo build --release -p loach-server --locked
 
 binary=target/release/loach-server

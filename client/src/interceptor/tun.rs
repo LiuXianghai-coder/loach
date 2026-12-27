@@ -19,8 +19,13 @@ use bytes::Bytes;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use loach_common::{
     crypto::Authenticator,
+    mux::TunnelIo,
     protocol::{Message, TargetAddr},
     tls::ClientTls,
+};
+use loach_plugin::{
+    PluginRegistry,
+    monitor::{MonitorPlugin, MonitorTransport},
 };
 use netstack_smoltcp::{StackBuilder, TcpListener};
 use tokio::{
@@ -29,6 +34,7 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, trace, warn};
 use tun::AbstractDevice;
 
@@ -267,6 +273,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
     } else {
         Arc::new(super::dns::InternalResolver::Local(local_resolver))
     };
+    start_plugins(config, &pool);
 
     // netstack 输出与 ICMP 回复共用同一个 TUN 写入通道。
     let (tun_tx, mut tun_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -488,6 +495,49 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     info!(server = %config.server.address, "流量拦截已启动");
     accept_connections(tcp_listener, pool, exclude_domains, direct).await
+}
+
+/// 客户端插件使用的 Monitor 传输实现：复用 `MuxPool` 打开 `TargetAddr::Monitor` 会话。
+struct PoolMonitorTransport {
+    pool: Arc<MuxPool>,
+}
+
+impl MonitorTransport for PoolMonitorTransport {
+    fn open_monitor(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<dyn TunnelIo>>> + Send>>
+    {
+        let pool = Arc::clone(&self.pool);
+        Box::pin(async move {
+            let tunnel = pool
+                .connect(TargetAddr::Monitor)
+                .await
+                .context("failed to connect monitor session")?;
+            let parts = tunnel.into_inner().into_parts();
+            Ok(Box::new(parts.io) as Box<dyn TunnelIo>)
+        })
+    }
+}
+
+/// 根据 `[plugins]` 配置启动插件；插件失败不影响代理主流程。
+fn start_plugins(config: &ClientConfig, pool: &Arc<MuxPool>) {
+    let monitor = &config.plugins.monitor;
+    if !monitor.enabled {
+        return;
+    }
+    let transport = Arc::new(PoolMonitorTransport {
+        pool: Arc::clone(pool),
+    });
+    let plugin = match MonitorPlugin::new(monitor.clone(), transport) {
+        Ok(plugin) => plugin,
+        Err(error) => {
+            warn!(%error, "monitor 插件初始化失败，已跳过");
+            return;
+        }
+    };
+    let mut registry = PluginRegistry::new();
+    registry.register(Arc::new(plugin));
+    registry.start(CancellationToken::new());
 }
 
 /// 根据配置加载客户端 TLS 参数；未启用时返回 `None`。

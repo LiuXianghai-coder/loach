@@ -394,7 +394,8 @@ upstream = ["10.0.0.53"]
 
 注意：这些配置只影响客户端自身发起的解析，不会改变系统应用（如 Chrome）向哪个
 DNS 服务器发查询；`dns.mode = "server"` 下应用 DNS 查询仍需通过 TUN 拦截，Linux
-上 `127.0.0.53` stub 的绕过问题仍由 `dns.manage_resolver` 控制。
+上 `127.0.0.53` stub 与 Windows 上 DNS Client 按网卡绑定查询的绕过问题由
+`dns.manage_resolver` 控制。
 
 > **Linux 系统 resolver**：`127.0.0.53`（systemd-resolved stub）、IPv6 与链路
 > 本地 DNS 服务器不会经过 TUN；浏览器通常会同时向多个 nameserver 查询并采用
@@ -415,6 +416,22 @@ DNS 服务器发查询；`dns.mode = "server"` 下应用 DNS 查询仍需通过 
 > 另外，ICMP（`ping`）的目标地址来自客户端应用的解析结果，服务端只会向该地址
 > 发送 Echo 请求，不会重新解析域名。
 
+> **Windows 系统 resolver**：Windows DNS Client（`ping`、浏览器等
+> `getaddrinfo` 使用的解析器）发 UDP 查询时会把套接字绑定到配置了该 DNS
+> 服务器的网卡上，**不按路由表选路**；Windows 8.1+ 还会并行查询所有网卡的
+> DNS 服务器。因此仅把系统 DNS 地址路由进 TUN 无法拦截系统解析，污染的响应
+> 往往先从物理网卡返回（表现为 `nslookup 8.8.8.8` 结果正常，但 `ping` 域名
+> 仍解析到被污染的地址）。默认 `dns.manage_resolver = true` 时，客户端会在
+> 运行期间添加一条根命名空间（`.`）的 NRPT 规则，把系统 DNS 查询指向 TUN
+> 子网内的虚拟 DNS 地址（不是本机接口地址，例如 `tun.address = "10.88.0.1/24"`
+> 时为 `10.88.0.2`，否则会被内核本地回环而不会进入 TUN），同时把该地址设置
+> 为 TUN 网卡的 DNS 服务器，查询进入 TUN 后交给服务端解析；退出时删除规则并
+> 重置网卡 DNS。`nslookup` 不读取 NRPT，但它的查询仍按路由进入 TUN。为应对
+> 崩溃或被强制结束等情况，客户端还会启动一个与主进程通过管道相连的独立守护
+> 进程：主进程无论以何种方式退出，管道写端关闭后守护进程都会删除 NRPT 规则
+> 并重置网卡 DNS；下次启动客户端时也会先清理带 loach 标记的遗留规则。设置
+> `manage_resolver = false` 可关闭接管，但系统解析可能仍返回污染答案。
+>
 > **WSL 用户注意**：新版 WSL 默认开启 DNS 隧道（`dnsTunneling=true`），会把
 > `10.255.255.254` 配置在 `lo` 上并监听 53 端口。该地址属于本机，`local` 路由
 > 优先于 TUN 路由，DNS 查询不会进入 TUN，因此 `dns.mode = "server"` 对它不生效，

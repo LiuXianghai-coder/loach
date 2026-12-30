@@ -91,6 +91,10 @@ fn ip_protocol(packet: &[u8]) -> Option<u8> {
 
 /// 启动 TUN 流量拦截，直到进程被终止。
 pub async fn run(config: &ClientConfig) -> Result<()> {
+    // 先让上次异常退出可能遗留的 Windows NRPT 规则失效，避免启动失败时系统
+    // DNS 仍指向已不存在的虚拟 DNS 地址而全部超时。
+    #[cfg(target_os = "windows")]
+    super::resolver::cleanup_stale_rules(&config.tun.name);
     // 客户端本地解析使用的 DNS：只影响引导解析、本地直连解析等客户端自身
     // 发起的查询，不要求与服务端 `[dns] upstream` 相同。
     let configured_dns = config.dns.local_upstream_addrs()?;
@@ -188,14 +192,6 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     // 解析排除域名模式；实际匹配发生在 HTTP 请求/TLS ClientHello 中。
     let exclude_domains = Arc::new(config.route.normalized_exclude_domains()?);
-    // dns.mode = "server" 时先接管系统 resolver：移除 127.0.0.53 stub 与
-    // IPv6/链路本地 DNS，避免应用绕过 TUN 拿到污染答案；退出时恢复。
-    #[cfg(target_os = "linux")]
-    let _resolver = super::resolver::SystemResolverGuard::install(config);
-    if config.dns.mode == DnsMode::Server {
-        // 切换服务端（尤其是不同区域）后系统解析器可能仍缓存旧服务端的答案。
-        super::dns_flush::flush_system_cache().await;
-    }
     let installed = install_routes(config, &device_name, &server_ips);
     let ipv6_ready = installed.ipv6_ready;
     let local_resolver = super::dns::LocalResolver::new(installed.dns_upstreams);
@@ -492,6 +488,20 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         }
         debug!(packets, "netstack -> TUN 任务结束");
     });
+
+    // 路由与 TUN 读写任务都已就绪后再接管系统 resolver（Linux 改写
+    // resolv.conf，Windows 配置 TUN 网卡 DNS 与 NRPT 规则），避免接管生效后
+    // 查询在路由/转发任务就绪前就指向不可达的虚拟地址而超时；退出时恢复。
+    // 必须声明在 _routes 之后，确保先撤销 DNS 接管再删除路由。
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let _resolver = {
+        let guard = super::resolver::SystemResolverGuard::install(config, &device_name);
+        if config.dns.mode == DnsMode::Server {
+            // 切换服务端（尤其是不同区域）后系统解析器可能仍缓存旧服务端的答案。
+            super::dns_flush::flush_system_cache().await;
+        }
+        guard
+    };
 
     info!(server = %config.server.address, "流量拦截已启动");
     accept_connections(tcp_listener, pool, exclude_domains, direct).await

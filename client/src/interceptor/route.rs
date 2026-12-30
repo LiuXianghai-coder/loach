@@ -1350,6 +1350,8 @@ fn install_windows(
     let ipv6_ready = configure_ipv6(config, device_name) || primary_tun_is_ipv6(config);
     let loopback_index = windows_loopback_index();
     let dns_servers = windows_dns_servers();
+    // 与 resolver.rs 的 NRPT 规则使用同一个虚拟 DNS 地址，需要确保它路由进 TUN。
+    let virtual_dns = super::resolver::virtual_dns_address(&config.tun.address);
 
     // Windows 没有 SO_BINDTODEVICE；直连时由 DirectConnector 绑定服务端
     // 对应的物理源地址。
@@ -1397,6 +1399,9 @@ fn install_windows(
     }
     for addr in &dns_servers {
         stale_prefixes.push(host_prefix(*addr));
+    }
+    if let Some(addr) = virtual_dns {
+        stale_prefixes.push(host_prefix(addr));
     }
     windows_remove_prefixes(tun_index, &dedup_preserving_order(stale_prefixes));
 
@@ -1486,6 +1491,11 @@ fn install_windows(
             }
         }
         DnsMode::Server => {
+            // NRPT 规则会把 Windows 系统 DNS 查询发往该虚拟 DNS 地址；显式添加
+            // 主机路由，确保它始终进入 TUN（即使 route.cidrs 未覆盖该地址）。
+            if let Some(addr) = virtual_dns {
+                guard.add_tun(host_prefix(addr), Family::of_ip(addr), tun_index);
+            }
             for addr in &dns_servers {
                 if covered_server_addrs.contains(addr) {
                     debug!(%addr, "DNS 服务器与服务端同地址，保留服务端排除路由");

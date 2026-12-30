@@ -106,11 +106,17 @@ pub struct DnsConfig {
     /// 缓存文件路径；缺省使用系统缓存目录。
     #[serde(default)]
     pub cache_file: Option<String>,
-    /// 是否临时接管系统 resolver 列表，仅 `mode = "server"` 且 Linux 时生效。
+    /// 是否临时接管系统 resolver 列表，仅 `mode = "server"` 且 Linux/Windows 时生效。
     ///
-    /// systemd-resolved 的 127.0.0.53 stub 以及链路本地/IPv6 DNS 服务器不经过
-    /// TUN，可能返回被污染的答案。启用后客户端在运行期间把 `/etc/resolv.conf`
-    /// 改写为只包含会被路由进 TUN 的 IPv4 DNS 服务器，退出时恢复原内容。
+    /// - Linux：systemd-resolved 的 127.0.0.53 stub 以及链路本地/IPv6 DNS
+    ///   服务器不经过 TUN，可能返回被污染的答案。启用后客户端在运行期间把
+    ///   `/etc/resolv.conf` 改写为只包含会被路由进 TUN 的 IPv4 DNS 服务器，
+    ///   退出时恢复原内容。
+    /// - Windows：DNS Client 按网卡绑定查询接口（不按路由表）并并行查询所有
+    ///   网卡的 DNS 服务器，仅靠路由无法拦截系统解析。启用后客户端把 TUN
+    ///   子网内的虚拟 DNS 地址（由 `tun.address` 推导，非本机接口地址）配置到
+    ///   TUN 网卡并添加根命名空间（`.`）的 NRPT 规则；退出时删除规则并重置
+    ///   网卡 DNS。另有独立守护进程在主进程异常终止时执行同样的清理。
     #[serde(default = "default_manage_resolver")]
     pub manage_resolver: bool,
     /// 客户端本地解析使用的 DNS 服务器列表（`ip`、`ip:port`、

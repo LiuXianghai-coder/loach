@@ -71,10 +71,14 @@ mode = "client"
 # 未设置 XDG_CACHE_HOME 时为 ~/.cache/loach/dns.toml）
 # 或 %LOCALAPPDATA%\loach\dns.toml（Windows）。
 # cache_file = "/path/to/loach-dns.toml"
-# 仅 mode = "server" 且 Linux 时生效：临时把 /etc/resolv.conf 中无法被 TUN
-# 拦截的 DNS 服务器（127.0.0.53 stub、IPv6、链路本地）移除，只保留会被
-# 路由进 TUN 的 IPv4 DNS；退出时恢复原文件。默认开启。
-# 这些地址可能让应用拿到被污染的答案（浏览器会采用最先返回的解析结果）。
+# 仅 mode = "server" 且 Linux/Windows 时生效：临时接管系统 resolver，退出时恢复。
+#   Linux  = 把 /etc/resolv.conf 中无法被 TUN 拦截的 DNS 服务器（127.0.0.53 stub、
+#            IPv6、链路本地）移除，只保留会被路由进 TUN 的 IPv4 DNS。
+#   Windows = 把 TUN 子网内的虚拟 DNS 地址（由 tun.address 推导，例如
+#             10.88.0.1/24 → 10.88.0.2）配置到 TUN 网卡并添加根命名空间（.）的
+#             NRPT 规则，避免 Windows DNS Client 按网卡直接查询物理 DNS 拿到污染
+#             答案；退出（含异常终止，由独立守护进程清理）时删除并重置。
+# 默认开启。
 # manage_resolver = true
 # 客户端本地解析使用的 DNS 服务器列表（ip、ip:port、[ipv6]:port，支持单个
 # 字符串或字符串数组）。只要求客户端可达，不需要与服务端 [dns] upstream 相同。

@@ -344,8 +344,8 @@ impl Filter {
     /// 把表达式中的 `host <hostname>` 解析成地址列表。
     ///
     /// 必须在安装 TUN 路由之前调用，否则本地 DNS 查询可能被送进 TUN。
-    /// 与 tcpdump 一样，只在启动时解析一次。配置了 `dns.upstream` 时使用
-    /// 指定的上游解析器，避免依赖系统 DNS 配置。
+    /// 与 tcpdump 一样，只在启动时解析一次。配置了 `dns.local_upstream`
+    /// 时使用指定的本地解析器，避免依赖系统 DNS 配置。
     pub async fn resolve_hostnames(self, upstreams: Option<&[SocketAddr]>) -> Result<Self> {
         match self {
             Filter::Host { direction, target } => {

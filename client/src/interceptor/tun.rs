@@ -45,7 +45,7 @@ use super::sniff::{Classify, MAX_SNIFF_BYTES, PrefixedStream, classify, sniff_in
 use crate::domain::DomainPatterns;
 use crate::tunnel::Tunnel;
 use crate::{
-    config::{ClientConfig, DnsMode, parse_cidr},
+    config::{ClientConfig, DirectResolve, DnsMode, parse_cidr},
     mux::{MuxOptions, MuxPool},
 };
 
@@ -91,11 +91,15 @@ fn ip_protocol(packet: &[u8]) -> Option<u8> {
 
 /// 启动 TUN 流量拦截，直到进程被终止。
 pub async fn run(config: &ClientConfig) -> Result<()> {
-    // 客户端显式配置的上游解析器：客户端自身解析与服务端共用同一列表，
-    // 避免依赖宿主机的系统 DNS 配置。
-    let configured_dns = config.dns.upstream_addrs()?;
+    // 先让上次异常退出可能遗留的 Windows NRPT 规则失效，避免启动失败时系统
+    // DNS 仍指向已不存在的虚拟 DNS 地址而全部超时。
+    #[cfg(target_os = "windows")]
+    super::resolver::cleanup_stale_rules(&config.tun.name);
+    // 客户端本地解析使用的 DNS：只影响引导解析、本地直连解析等客户端自身
+    // 发起的查询，不要求与服务端 `[dns] upstream` 相同。
+    let configured_dns = config.dns.local_upstream_addrs()?;
     if let Some(upstreams) = &configured_dns {
-        info!(?upstreams, "客户端 DNS 上游解析器");
+        info!(?upstreams, "客户端本地 DNS 解析器");
     }
     let capture_expression = config
         .capture
@@ -108,6 +112,7 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         .transpose()
         .context("invalid capture.filter")?;
     // 必须在安装 TUN 路由前解析 host 主机名，否则本地 DNS 查询会进入 TUN。
+    // 抓包过滤只影响日志，始终使用本地解析（local_upstream 或系统 DNS）。
     let capture_filter = match capture_filter {
         Some(filter) => Some(
             filter
@@ -187,17 +192,9 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
 
     // 解析排除域名模式；实际匹配发生在 HTTP 请求/TLS ClientHello 中。
     let exclude_domains = Arc::new(config.route.normalized_exclude_domains()?);
-    // dns.mode = "server" 时先接管系统 resolver：移除 127.0.0.53 stub 与
-    // IPv6/链路本地 DNS，避免应用绕过 TUN 拿到污染答案；退出时恢复。
-    #[cfg(target_os = "linux")]
-    let _resolver = super::resolver::SystemResolverGuard::install(config);
-    if config.dns.mode == DnsMode::Server {
-        // 切换服务端（尤其是不同区域）后系统解析器可能仍缓存旧服务端的答案。
-        super::dns_flush::flush_system_cache().await;
-    }
     let installed = install_routes(config, &device_name, &server_ips);
     let ipv6_ready = installed.ipv6_ready;
-    let direct_resolver = Arc::new(super::dns::DirectResolver::new(installed.dns_upstreams));
+    let local_resolver = super::dns::LocalResolver::new(installed.dns_upstreams);
     let direct = Arc::new(DirectConnector::new(
         &installed.direct_devices,
         &server_addrs,
@@ -256,6 +253,22 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         MuxOptions::new(config.mux.connections, config.mux.max_streams),
         tls,
     ));
+    // 直连域名的 DNS 解析来源：默认本地物理网卡；配置 direct_resolve = "server"
+    // 时复用隧道 DNS 服务，由服务端使用自己的 `[dns] upstream` 解析。
+    let direct_resolver = if config.dns.direct_resolve == DirectResolve::Server {
+        if config.dns.mode == DnsMode::Server {
+            info!("直连域名将经隧道由服务端 DNS 解析");
+            Arc::new(super::dns::InternalResolver::Tunnel(Arc::clone(&pool)))
+        } else {
+            warn!(
+                "dns.direct_resolve = \"server\" 仅在 dns.mode = \"server\" 时生效，\
+                 已改用本地解析"
+            );
+            Arc::new(super::dns::InternalResolver::Local(local_resolver))
+        }
+    } else {
+        Arc::new(super::dns::InternalResolver::Local(local_resolver))
+    };
     start_plugins(config, &pool);
 
     // netstack 输出与 ICMP 回复共用同一个 TUN 写入通道。
@@ -476,6 +489,20 @@ pub async fn run(config: &ClientConfig) -> Result<()> {
         debug!(packets, "netstack -> TUN 任务结束");
     });
 
+    // 路由与 TUN 读写任务都已就绪后再接管系统 resolver（Linux 改写
+    // resolv.conf，Windows 配置 TUN 网卡 DNS 与 NRPT 规则），避免接管生效后
+    // 查询在路由/转发任务就绪前就指向不可达的虚拟地址而超时；退出时恢复。
+    // 必须声明在 _routes 之后，确保先撤销 DNS 接管再删除路由。
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let _resolver = {
+        let guard = super::resolver::SystemResolverGuard::install(config, &device_name);
+        if config.dns.mode == DnsMode::Server {
+            // 切换服务端（尤其是不同区域）后系统解析器可能仍缓存旧服务端的答案。
+            super::dns_flush::flush_system_cache().await;
+        }
+        guard
+    };
+
     info!(server = %config.server.address, "流量拦截已启动");
     accept_connections(tcp_listener, pool, exclude_domains, direct).await
 }
@@ -631,8 +658,9 @@ fn build_configuration(config: &ClientConfig) -> Result<tun::Configuration> {
 
 /// 在安装 TUN 路由之前解析服务端地址并缓存，避免后续建连依赖 DNS。
 ///
-/// 配置了 `dns.upstream` 且 `server.address` 为域名时，使用配置的上游解析，
-/// 不依赖宿主机 DNS。
+/// 配置了 `dns.local_upstream` 且 `server.address` 为域名时，使用客户端本地
+/// 可达的上游解析，不依赖宿主机 DNS。引导解析发生在隧道建立之前，因此不能
+/// 委托给服务端。
 async fn resolve_server(
     address: &str,
     upstreams: Option<&[SocketAddr]>,
@@ -1146,7 +1174,7 @@ exclude = ["127.0.0.0/8"]
     }
 
     #[tokio::test]
-    async fn resolves_server_domain_with_configured_upstream() {
+    async fn resolves_server_domain_with_local_upstream() {
         let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let upstream = responder.local_addr().unwrap();
         let server = tokio::spawn(async move {

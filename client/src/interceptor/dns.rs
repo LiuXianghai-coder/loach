@@ -6,6 +6,7 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
@@ -50,21 +51,22 @@ struct DirectUpstream {
     device: String,
 }
 
-/// 直连域名的查询时解析器。
+/// 直连域名的本地查询解析器。
 ///
 /// `dns.mode = "server"` 时，发往 DNS 服务器的流量已被路由到 TUN，客户端
 /// 自身的 `getaddrinfo` 也会被自己拦截，无法得到客户端视角的地址。这里
 /// 把应用的原始 DNS 报文通过绑定到物理网卡（Linux `SO_BINDTODEVICE`）的
-/// UDP 套接字直接发给上游 DNS，绕过 TUN，从而拿到物理网络视角的结果。
+/// UDP 套接字直接发给客户端可达的上游 DNS（`dns.local_upstream` 或系统
+/// DNS），绕过 TUN，从而拿到物理网络视角的结果。
 ///
 /// 非 Linux 平台暂时无法绑定物理网卡，`query` 直接返回 `None`；调用方会
-/// 返回 SERVFAIL，而不是把服务端视角（可能被污染）的地址用于直连。
+/// 返回 SERVFAIL，而不是把不可信/不可直连的地址用于直连。
 #[derive(Debug, Clone, Default)]
-pub struct DirectResolver {
+pub struct LocalResolver {
     upstreams: Vec<DirectUpstream>,
 }
 
-impl DirectResolver {
+impl LocalResolver {
     /// `upstreams` 为「DNS 服务器地址 + 物理网卡名」，必须在安装 TUN
     /// 路由之前采集。
     pub fn new(upstreams: Vec<(SocketAddr, String)>) -> Self {
@@ -106,14 +108,93 @@ impl DirectResolver {
             };
             // 只接受与查询 ID 一致、且确实是响应的报文，避免把陈旧的
             // 数据报交给应用。
-            if response.len() >= DNS_HEADER_LEN
-                && u16::from_be_bytes([response[0], response[1]]) == id
-                && response[2] & 0x80 != 0
-            {
+            if valid_dns_response(&response, id) {
                 return Some(response);
             }
         }
         None
+    }
+}
+
+/// 客户端自身解析（`route.exclude_domains`）使用的解析器。
+///
+/// 两条路径都不要求客户端能直连服务端配置的 DNS：
+/// - [`InternalResolver::Local`]：通过物理网卡查询客户端可达的本地/DNS；
+/// - [`InternalResolver::Tunnel`]：把 DNS 查询经既有隧道发给服务端，由服务端
+///   使用自己的 `[dns] upstream` 解析，客户端拿到地址后仍走物理网卡直连。
+#[derive(Clone)]
+pub enum InternalResolver {
+    Local(LocalResolver),
+    Tunnel(Arc<MuxPool>),
+}
+
+impl InternalResolver {
+    /// 返回解析来源，用于日志。
+    pub fn source(&self) -> &'static str {
+        match self {
+            InternalResolver::Local(_) => "local",
+            InternalResolver::Tunnel(_) => "server",
+        }
+    }
+
+    /// 解析一个原始 DNS 查询，返回原始 DNS 响应。
+    pub async fn query(&self, payload: &[u8], preferred: IpAddr) -> Option<Vec<u8>> {
+        match self {
+            InternalResolver::Local(resolver) => resolver.query(payload, preferred).await,
+            InternalResolver::Tunnel(pool) => query_via_tunnel(pool, payload).await,
+        }
+    }
+}
+
+/// 校验 DNS 响应与查询的事务 ID 一致且设置了 QR 位。
+fn valid_dns_response(response: &[u8], id: u16) -> bool {
+    response.len() >= DNS_HEADER_LEN
+        && u16::from_be_bytes([response[0], response[1]]) == id
+        && response[2] & 0x80 != 0
+}
+
+/// 经隧道向服务端发送 DNS 查询，复用 `TargetAddr::Dns` 请求/响应协议。
+async fn query_via_tunnel(pool: &MuxPool, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < DNS_HEADER_LEN {
+        return None;
+    }
+    let id = u16::from_be_bytes([payload[0], payload[1]]);
+    let result = timeout(DNS_REPLY_TIMEOUT, async {
+        let tunnel = pool
+            .connect(TargetAddr::Dns)
+            .await
+            .context("failed to connect server for dns")?;
+        let mut framed = tunnel.into_inner();
+        framed
+            .send(Message::Data(Bytes::copy_from_slice(payload)))
+            .await
+            .context("failed to send dns query")?;
+        match framed.next().await {
+            Some(Ok(Message::Data(response))) => Ok(response.to_vec()),
+            Some(Ok(Message::Close)) | None => {
+                bail!("server closed dns session without response")
+            }
+            Some(Ok(other)) => bail!("unexpected dns tunnel frame: {other:?}"),
+            Some(Err(error)) => Err(error).context("failed to decode dns response"),
+        }
+    })
+    .await;
+
+    match result {
+        Ok(Ok(response)) if valid_dns_response(&response, id) => Some(response),
+        Ok(Ok(_)) => {
+            debug!("服务端返回的 DNS 响应与查询不匹配，已忽略");
+            None
+        }
+        Ok(Err(error)) => {
+            let error = loach_common::error::format_chain(error.chain());
+            debug!(%error, "经隧道解析直连域名失败");
+            None
+        }
+        Err(_) => {
+            debug!("等待服务端 DNS 响应超时");
+            None
+        }
     }
 }
 
@@ -636,8 +717,8 @@ fn udp_checksum_v6(source: Ipv6Addr, destination: Ipv6Addr, udp: &[u8]) -> u16 {
 pub struct DirectAccess<'a> {
     /// 配置的直连域名模式。
     pub domains: &'a DomainPatterns,
-    /// 通过物理网卡直接查询上游 DNS 的解析器。
-    pub resolver: &'a DirectResolver,
+    /// 直连域名的解析器（本地或经隧道交给服务端）。
+    pub resolver: &'a InternalResolver,
 }
 
 /// 拦截一个 DNS 查询：打开 mux stream、转发查询并把响应写回 TUN。
@@ -676,10 +757,11 @@ pub async fn forward(
         }
     }
 
-    // 直连域名只通过物理网卡解析，避免把服务端视角（可能被污染或不可
-    // 直连）的地址交给应用。本地解析失败时返回 SERVFAIL，而不是回退到
-    // 服务端，否则污染后的地址会被用于直连请求。
+    // 直连域名按 direct_resolve 决定的来源解析（本地物理网卡或经隧道交给
+    // 服务端）。解析失败时返回 SERVFAIL，而不是回退到另一来源，避免把与
+    // 配置策略不一致的地址交给应用。
     if direct {
+        let resolve_source = direct_access.resolver.source();
         match direct_access
             .resolver
             .query(&query.payload, query.destination)
@@ -696,21 +778,24 @@ pub async fn forward(
                             server = %query.destination,
                             %question,
                             ?addresses,
-                            "直连域名：已通过物理网卡直接解析"
+                            source = resolve_source,
+                            "直连域名：解析成功"
                         );
                         return Ok(());
                     }
                     Some(packet) => debug!(
                         server = %query.destination,
                         %question,
+                        source = resolve_source,
                         len = packet.len(),
                         mtu,
-                        "直连域名的本地 DNS 应答超过 TUN MTU，已丢弃"
+                        "直连域名的 DNS 应答超过 TUN MTU，已丢弃"
                     ),
                     None => debug!(
                         server = %query.destination,
                         %question,
-                        "直连域名的本地 DNS 应答无效，已丢弃"
+                        source = resolve_source,
+                        "直连域名的 DNS 应答无效，已丢弃"
                     ),
                 }
             }
@@ -718,7 +803,8 @@ pub async fn forward(
                 warn!(
                     server = %query.destination,
                     %question,
-                    "直连域名无法通过物理网卡解析；为避免 DNS 污染，不回退到服务端"
+                    source = resolve_source,
+                    "直连域名解析失败；为避免 DNS 污染，不回退到其他解析来源"
                 );
                 if let Some(packet) = servfail_packet(&query) {
                     if packet.len() <= mtu {
@@ -1056,7 +1142,7 @@ mod tests {
 
     #[test]
     fn filters_unusable_direct_upstreams() {
-        let resolver = DirectResolver::new(vec![
+        let resolver = LocalResolver::new(vec![
             ("192.168.1.1:53".parse().unwrap(), "wlp2s0".to_owned()),
             ("192.168.1.1:53".parse().unwrap(), "wlp2s0".to_owned()),
             ("127.0.0.53:53".parse().unwrap(), "lo".to_owned()),
@@ -1163,6 +1249,99 @@ mod tests {
         pseudo.extend_from_slice(&packet[20..20 + udp_len]);
         assert_eq!(ones_complement_sum(&pseudo), 0, "UDP checksum");
     }
+    #[test]
+    fn validates_tunnel_dns_responses() {
+        let response = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert!(valid_dns_response(&response, 0x1234));
+        assert!(!valid_dns_response(&response, 0x9999), "事务 ID 必须一致");
+        let mut query_echo = response;
+        query_echo[2] = 0x01;
+        assert!(!valid_dns_response(&query_echo, 0x1234), "必须设置 QR 位");
+        assert!(!valid_dns_response(&response[..DNS_HEADER_LEN - 1], 0x1234));
+    }
+
+    #[tokio::test]
+    async fn queries_direct_domain_through_tunnel() {
+        use loach_common::{
+            crypto::Authenticator,
+            mux::{
+                MUX_PREFACE_LENGTH, MuxCapabilities, MuxServer, decode_preface,
+                encode_server_preface,
+            },
+        };
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use tokio_util::{
+            codec::Framed,
+            compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt},
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let query = dns_payload();
+        let expected_query = query.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut preface = [0u8; MUX_PREFACE_LENGTH];
+            socket.read_exact(&mut preface).await.unwrap();
+            assert_eq!(
+                decode_preface(&preface).unwrap(),
+                loach_common::protocol::PROTOCOL_VERSION
+            );
+            socket
+                .write_all(&encode_server_preface(MuxCapabilities::none()))
+                .await
+                .unwrap();
+            socket.flush().await.unwrap();
+
+            let mut mux = MuxServer::new(TokioAsyncReadCompatExt::compat(socket), 8);
+            // 持续 poll 底层 yamux 连接，否则 stream 上的帧不会被驱动。
+            while let Some(stream) = mux.next_stream().await {
+                let stream = FuturesAsyncReadCompatExt::compat(stream.unwrap());
+                let expected = expected_query.clone();
+                tokio::spawn(async move {
+                    let mut framed = Framed::new(stream, loach_common::codec::TunnelCodec::new());
+                    while let Some(frame) = framed.next().await {
+                        match frame.unwrap() {
+                            Message::Handshake(handshake) => {
+                                assert_eq!(handshake.target, TargetAddr::Dns);
+                            }
+                            Message::Data(payload) => {
+                                assert_eq!(&payload[..], &expected[..]);
+                                let mut response = payload.to_vec();
+                                response[2] |= 0x80;
+                                framed
+                                    .send(Message::Data(Bytes::from(response)))
+                                    .await
+                                    .unwrap();
+                            }
+                            Message::Close => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool = MuxPool::new(
+            vec![server_addr],
+            Authenticator::new("secret").unwrap(),
+            crate::mux::MuxOptions::new(1, 8),
+            None,
+        );
+        let resolver = InternalResolver::Tunnel(Arc::new(pool));
+        let response = resolver
+            .query(&query, "8.8.8.8".parse().unwrap())
+            .await
+            .unwrap();
+        let mut expected = query;
+        expected[2] |= 0x80;
+        assert_eq!(response, expected);
+        server.abort();
+        let _ = server.await;
+    }
+
     #[tokio::test]
     async fn resolves_host_through_configured_upstream() {
         let responder = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

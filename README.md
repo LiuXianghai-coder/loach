@@ -309,22 +309,29 @@ IMAP）会多等这段时间。
 
 - 匹配语义：`example.com` 只匹配自身；`*.example.com` 匹配其子域名（至少
   多一级标签），**不匹配** `example.com` 本身。大小写不敏感，忽略末尾的点。
-- `dns.mode = "server"` 时，命中 `exclude_domains` 的 DNS 查询只通过物理网卡
-  向本地 DNS 解析，不读也不写服务端 DNS 缓存；本地解析失败时返回 `SERVFAIL`，
-  而不是回退到服务端，避免被污染的服务端答案被用于直连。`dns.mode = "client"`
-  时由系统解析器正常解析。
-- 本地解析优先使用客户端 `[dns] upstream` 配置的解析器（通过物理网卡直接查询），
-  未配置时才使用系统配置中至少一个非回环 DNS 服务器（例如路由器或公共 DNS）。
-  如果 `/etc/resolv.conf` 只有 `127.0.0.53` 这类本机 stub 且未配置 `dns.upstream`，
-  物理网卡直连解析不可用，这些域名会返回 `SERVFAIL`。客户端无法判断本地 DNS
-  本身是否被污染，建议使用可信解析器，并让客户端与服务端使用相同的 `upstream`。
+- `dns.mode = "server"` 时，命中 `exclude_domains` 的 DNS 查询按
+  `dns.direct_resolve` 选择的来源解析，不读也不写服务端 DNS 缓存；解析失败时
+  返回 `SERVFAIL`，不会回退到另一来源，避免把与配置策略不一致的地址用于直连。
+  `dns.mode = "client"` 时由系统解析器正常解析。
+  - `direct_resolve = "local"`（默认）：通过物理网卡直接查询客户端可达的本地
+    DNS（`dns.local_upstream`，未配置时为系统配置中至少一个非回环 DNS 服务器，
+    例如路由器或公共 DNS），得到客户端网络视角的结果。如果 `/etc/resolv.conf`
+    只有 `127.0.0.53` 这类本机 stub 且未配置 `dns.local_upstream`，物理网卡
+    直连解析不可用，这些域名会返回 `SERVFAIL`。
+  - `direct_resolve = "server"`：把 DNS 查询经隧道交给服务端，由服务端使用
+    自己的 `[dns] upstream` 解析后返回；拿到地址后连接仍由客户端物理网卡直连
+    目标。适用于服务端 DNS 对客户端不可达，或需要与代理流量保持一致解析结果
+    的场景。若服务端 DNS 返回的是仅服务端网络可达的地址，客户端直连仍会失败。
+- 客户端本地上游（`dns.local_upstream`）只要求客户端可达，不需要与服务端的
+  `[dns] upstream` 相同。客户端无法判断本地 DNS 本身是否被污染；需要可靠且与
+  代理流量一致的解析结果时，请使用 `direct_resolve = "server"`。
 - 只覆盖能识别域名的 HTTP/HTTPS TCP 连接。QUIC/HTTP3、ECH（加密 SNI）、ICMP
   以及非 HTTP/TLS 协议没有可用的域名信息，仍会经过 `loach-server`；需要按 IP
   直连的流量请写入 `route.exclude`。
 - 直连依赖物理网卡/源地址信息；无法建立直连时，命中的连接会被拒绝，不会静默
   回退到代理。Linux 使用物理网卡名；Windows/macOS 使用物理源地址尽力而为。
-- 每次 DNS 查询都会重新走本地解析，域名切换到新地址（例如 CDN 轮换）后无需
-  重启客户端。
+- 每次 DNS 查询都会重新走配置的解析来源，域名切换到新地址（例如 CDN 轮换）后
+  无需重启客户端。
 
 # DNS 解析位置
 默认由客户端本地解析 DNS（查询绕过 TUN、直接走物理网络）。如果希望应用拿到的
@@ -345,32 +352,50 @@ filter_aaaa = true
 上游，总预算 8 秒（小于客户端 10 秒的等待时间），避免某个解析器丢包/不可达时所有
 查询失败。
 
-### 客户端固定上游 DNS
+### 客户端的本地解析与直连域名解析来源
 
-客户端也可以在 `[dns]` 中配置与服务端相同的 `upstream` 列表：
+服务端自己的 `[dns] upstream` 只需要服务端可达（例如服务端内网 DNS 或
+`127.0.0.53`），客户端不需要能访问它。客户端本地解析与 `exclude_domains`
+的解析来源分别配置：
 
 ```toml
 # config/client.toml
 [dns]
 mode = "server"
-upstream = ["223.5.5.5", "8.8.8.8"]
+# 可选：客户端本地解析使用的 DNS，只需客户端可达；未配置时使用系统 DNS。
+# 格式为 ip、ip:port、[ipv6]:port，支持单个字符串或字符串数组。
+local_upstream = ["223.5.5.5", "8.8.8.8"]
+
+# route.exclude_domains 命中域名的 DNS 解析来源：
+#   local  = 通过物理网卡查询 local_upstream/系统 DNS（默认）
+#   server = 经隧道交给服务端，使用服务端 [dns] upstream 解析
+direct_resolve = "local"
 ```
 
 ```toml
 # config/server.toml
 [dns]
-upstream = ["223.5.5.5", "8.8.8.8"]
+# 仅服务端使用的上游解析器，客户端无需可达
+upstream = ["10.0.0.53"]
 ```
 
-两处格式一致（`ip`、`ip:port`、`[ipv6]:port`，支持单个字符串或字符串数组）。
-客户端自身的解析——`route.exclude_domains` 的直连解析、`capture.filter` 中的
-主机名、以及 `server.address` 为域名时的启动解析——都改为通过物理网卡直接查询
-配置的上游，不再读取宿主机的系统 DNS 配置；两端使用相同列表时，直连域名与服务端
-解析到的地址保持一致。未配置 `upstream` 时客户端沿用系统 DNS 行为。
+- `local_upstream` 只影响客户端自身发起的本地解析：域名形式的
+  `server.address` 引导解析、`capture.filter` 中的主机名、`dns.mode = "client"`
+  以及 `direct_resolve = "local"` 时的直连域名解析。这些查询通过物理网卡直接
+  发出，不再读取宿主机的系统 DNS 配置；未配置时沿用系统 DNS 行为。
+- `direct_resolve = "server"` 仅 `dns.mode = "server"` 时生效：直连域名的 DNS
+  查询经隧道（复用 `TargetAddr::Dns` 会话）交给服务端解析，客户端拿到地址后
+  仍从物理网卡直连目标。它不要求客户端能访问服务端的 DNS，也不依赖两端配置相同
+  的地址。
+- `server.address` 为域名时总是在建立隧道之前本地解析，不能委托给服务端；如果
+  该域名只能由服务端 DNS 解析，请改为 IP 地址或配置客户端可达的
+  `local_upstream` / 系统 DNS。
+- 旧版的客户端 `[dns] upstream` 已拆分为 `local_upstream` 与 `direct_resolve`。
 
-注意：该配置只影响客户端自身发起的解析，不会改变系统应用（如 Chrome）向哪个
+注意：这些配置只影响客户端自身发起的解析，不会改变系统应用（如 Chrome）向哪个
 DNS 服务器发查询；`dns.mode = "server"` 下应用 DNS 查询仍需通过 TUN 拦截，Linux
-上 `127.0.0.53` stub 的绕过问题仍由 `dns.manage_resolver` 控制。
+上 `127.0.0.53` stub 与 Windows 上 DNS Client 按网卡绑定查询的绕过问题由
+`dns.manage_resolver` 控制。
 
 > **Linux 系统 resolver**：`127.0.0.53`（systemd-resolved stub）、IPv6 与链路
 > 本地 DNS 服务器不会经过 TUN；浏览器通常会同时向多个 nameserver 查询并采用
@@ -391,6 +416,22 @@ DNS 服务器发查询；`dns.mode = "server"` 下应用 DNS 查询仍需通过 
 > 另外，ICMP（`ping`）的目标地址来自客户端应用的解析结果，服务端只会向该地址
 > 发送 Echo 请求，不会重新解析域名。
 
+> **Windows 系统 resolver**：Windows DNS Client（`ping`、浏览器等
+> `getaddrinfo` 使用的解析器）发 UDP 查询时会把套接字绑定到配置了该 DNS
+> 服务器的网卡上，**不按路由表选路**；Windows 8.1+ 还会并行查询所有网卡的
+> DNS 服务器。因此仅把系统 DNS 地址路由进 TUN 无法拦截系统解析，污染的响应
+> 往往先从物理网卡返回（表现为 `nslookup 8.8.8.8` 结果正常，但 `ping` 域名
+> 仍解析到被污染的地址）。默认 `dns.manage_resolver = true` 时，客户端会在
+> 运行期间添加一条根命名空间（`.`）的 NRPT 规则，把系统 DNS 查询指向 TUN
+> 子网内的虚拟 DNS 地址（不是本机接口地址，例如 `tun.address = "10.88.0.1/24"`
+> 时为 `10.88.0.2`，否则会被内核本地回环而不会进入 TUN），同时把该地址设置
+> 为 TUN 网卡的 DNS 服务器，查询进入 TUN 后交给服务端解析；退出时删除规则并
+> 重置网卡 DNS。`nslookup` 不读取 NRPT，但它的查询仍按路由进入 TUN。为应对
+> 崩溃或被强制结束等情况，客户端还会启动一个与主进程通过管道相连的独立守护
+> 进程：主进程无论以何种方式退出，管道写端关闭后守护进程都会删除 NRPT 规则
+> 并重置网卡 DNS；下次启动客户端时也会先清理带 loach 标记的遗留规则。设置
+> `manage_resolver = false` 可关闭接管，但系统解析可能仍返回污染答案。
+>
 > **WSL 用户注意**：新版 WSL 默认开启 DNS 隧道（`dnsTunneling=true`），会把
 > `10.255.255.254` 配置在 `lo` 上并监听 53 端口。该地址属于本机，`local` 路由
 > 优先于 TUN 路由，DNS 查询不会进入 TUN，因此 `dns.mode = "server"` 对它不生效，
@@ -422,9 +463,9 @@ IPv6 出口时，客户端会自动启用该行为（见下文「IPv6 支持」�
 - 缓存遵守 DNS 应答中的 TTL（单条最长 24 小时），只缓存 `NOERROR` 的单问题
   A/AAAA 应答；HTTPS/SVCB、TXT 等记录类型仍原样转发，不参与缓存。
 - 缓存键为 `(域名, A/AAAA)`，域名不区分大小写并忽略末尾的点。
-- `route.exclude_domains` 中的域名不参与缓存：服务端模式下这些查询只通过
-  物理网卡上的本地 DNS 解析，既不读取也不写入服务端缓存；本地解析失败时
-  返回 `SERVFAIL`，避免 DNS 污染。
+- `route.exclude_domains` 中的域名不参与缓存：服务端模式下这些查询按
+  `dns.direct_resolve` 解析（本地或经隧道），既不读取也不写入服务端 DNS
+  缓存；解析失败时返回 `SERVFAIL`，避免 DNS 污染或策略不一致。
 - 缓存文件缺省位于 `$XDG_CACHE_HOME/loach/dns.toml`（未设置时为
   `~/.cache/loach/dns.toml`），Windows 下位于 `%LOCALAPPDATA%\loach\dns.toml`。
   最多保留 4096 条，超出后淘汰最早过期的条目。可用 `[dns] cache_file` 指定其他

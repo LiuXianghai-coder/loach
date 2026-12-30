@@ -17,7 +17,7 @@ mod dns_cache;
 mod dns_flush;
 mod icmp;
 mod packet;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod resolver;
 mod route;
 mod sniff;

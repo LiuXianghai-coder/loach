@@ -47,7 +47,8 @@ exclude = ["127.0.0.0/8"]
 # HTTP/HTTPS TCP 连接（QUIC/HTTP3、ECH、ICMP 等仍走代理）。
 # 首包晚于 300ms 到达（预连接、空闲 socket）时，隧道建立后仍会检查首个
 # 上行数据；命中排除域名且服务端尚未发言时会关闭隧道改走直连。
-# dns.mode = "server" 时这些域名只通过物理网卡本地解析，不读写服务端 DNS 缓存。
+# dns.mode = "server" 时这些域名的 DNS 解析来源由 [dns] direct_resolve 决定，
+# 不读写服务端 DNS 缓存。
 # exclude_domains = ["example.com", "*.corp.internal"]
 
 [dns]
@@ -62,7 +63,7 @@ mode = "client"
 # filter_aaaa = true
 # 仅 mode = "server" 时生效：缓存服务端解析出的 A/AAAA 结果。
 # 缓存遵守 DNS 应答中的 TTL，命中时客户端直接应答，不再经过隧道。
-# route.exclude_domains 命中的域名不使用缓存（只走物理网卡本地解析）。
+# route.exclude_domains 命中的域名不使用缓存（按 direct_resolve 解析）。
 # 每次启动都会丢弃磁盘上的旧缓存文件，只在本次会话内重新缓存；启动时
 # 还会清空操作系统 DNS 缓存（浏览器自身缓存需重启浏览器或手动清空）。
 # cache = true
@@ -70,18 +71,26 @@ mode = "client"
 # 未设置 XDG_CACHE_HOME 时为 ~/.cache/loach/dns.toml）
 # 或 %LOCALAPPDATA%\loach\dns.toml（Windows）。
 # cache_file = "/path/to/loach-dns.toml"
-# 仅 mode = "server" 且 Linux 时生效：临时把 /etc/resolv.conf 中无法被 TUN
-# 拦截的 DNS 服务器（127.0.0.53 stub、IPv6、链路本地）移除，只保留会被
-# 路由进 TUN 的 IPv4 DNS；退出时恢复原文件。默认开启。
-# 这些地址可能让应用拿到被污染的答案（浏览器会采用最先返回的解析结果）。
+# 仅 mode = "server" 且 Linux/Windows 时生效：临时接管系统 resolver，退出时恢复。
+#   Linux  = 把 /etc/resolv.conf 中无法被 TUN 拦截的 DNS 服务器（127.0.0.53 stub、
+#            IPv6、链路本地）移除，只保留会被路由进 TUN 的 IPv4 DNS。
+#   Windows = 把 TUN 子网内的虚拟 DNS 地址（由 tun.address 推导，例如
+#             10.88.0.1/24 → 10.88.0.2）配置到 TUN 网卡并添加根命名空间（.）的
+#             NRPT 规则，避免 Windows DNS Client 按网卡直接查询物理 DNS 拿到污染
+#             答案；退出（含异常终止，由独立守护进程清理）时删除并重置。
+# 默认开启。
 # manage_resolver = true
-# 客户端自身的上游 DNS 解析器列表（格式与服务端 [dns] upstream 相同：
-# ip、ip:port、[ipv6]:port，支持单个字符串或字符串数组）。
-# 配置后，客户端自身发起的解析（route.exclude_domains 的直连解析、
-# capture.filter 的主机名、域名形式的 server.address）都通过物理网卡
-# 直接查询这些上游，不再读取系统 DNS 配置；建议与服务端配置完全相同的
-# 列表，使两端解析结果一致。未配置时使用系统 DNS。
-# upstream = ["223.5.5.5", "8.8.8.8"]
+# 客户端本地解析使用的 DNS 服务器列表（ip、ip:port、[ipv6]:port，支持单个
+# 字符串或字符串数组）。只要求客户端可达，不需要与服务端 [dns] upstream 相同。
+# 仅影响客户端自身发起的本地解析：route.exclude_domains 的本地直连解析、
+# capture.filter 的主机名、域名形式的 server.address；未配置时使用系统 DNS。
+# local_upstream = ["223.5.5.5", "8.8.8.8"]
+# route.exclude_domains 命中域名的 DNS 解析来源：
+#   local  = 通过物理网卡查询 local_upstream/系统 DNS（默认）
+#   server = 经隧道交给服务端，使用服务端 [dns] upstream 解析，
+#            客户端拿到地址后仍从物理网卡直连目标
+# 仅 mode = "server" 时生效。
+# direct_resolve = "local"
 
 [capture]
 # tcpdump 风格抓包过滤，只影响日志，不改变代理行为。

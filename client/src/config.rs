@@ -69,6 +69,19 @@ pub enum DnsMode {
     Server,
 }
 
+/// 直连域名（`route.exclude_domains`）的解析来源。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectResolve {
+    /// 由客户端本地解析：使用 `dns.local_upstream` 或系统 DNS，
+    /// 通过物理网卡直接查询（默认）。
+    #[default]
+    Local,
+    /// 经隧道交给服务端解析，使用服务端 `[dns] upstream` 得到答案；
+    /// 解析完成后仍由客户端从物理网卡直连目标。仅 `mode = "server"` 时生效。
+    Server,
+}
+
 /// DNS 配置。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -93,26 +106,40 @@ pub struct DnsConfig {
     /// 缓存文件路径；缺省使用系统缓存目录。
     #[serde(default)]
     pub cache_file: Option<String>,
-    /// 是否临时接管系统 resolver 列表，仅 `mode = "server"` 且 Linux 时生效。
+    /// 是否临时接管系统 resolver 列表，仅 `mode = "server"` 且 Linux/Windows 时生效。
     ///
-    /// systemd-resolved 的 127.0.0.53 stub 以及链路本地/IPv6 DNS 服务器不经过
-    /// TUN，可能返回被污染的答案。启用后客户端在运行期间把 `/etc/resolv.conf`
-    /// 改写为只包含会被路由进 TUN 的 IPv4 DNS 服务器，退出时恢复原内容。
+    /// - Linux：systemd-resolved 的 127.0.0.53 stub 以及链路本地/IPv6 DNS
+    ///   服务器不经过 TUN，可能返回被污染的答案。启用后客户端在运行期间把
+    ///   `/etc/resolv.conf` 改写为只包含会被路由进 TUN 的 IPv4 DNS 服务器，
+    ///   退出时恢复原内容。
+    /// - Windows：DNS Client 按网卡绑定查询接口（不按路由表）并并行查询所有
+    ///   网卡的 DNS 服务器，仅靠路由无法拦截系统解析。启用后客户端把 TUN
+    ///   子网内的虚拟 DNS 地址（由 `tun.address` 推导，非本机接口地址）配置到
+    ///   TUN 网卡并添加根命名空间（`.`）的 NRPT 规则；退出时删除规则并重置
+    ///   网卡 DNS。另有独立守护进程在主进程异常终止时执行同样的清理。
     #[serde(default = "default_manage_resolver")]
     pub manage_resolver: bool,
-    /// 客户端使用的上游 DNS 服务器列表，格式与 `loach-server` 的
-    /// `[dns] upstream` 相同（`ip`、`ip:port`、`[ipv6]:port`，支持单个
-    /// 字符串或字符串数组）。
+    /// 客户端本地解析使用的 DNS 服务器列表（`ip`、`ip:port`、
+    /// `[ipv6]:port`，支持单个字符串或字符串数组）。
     ///
-    /// 配置后，客户端自身的解析（`route.exclude_domains` 的直连解析、
-    /// `capture.filter` 主机名、域名形式的 `server.address`）都改用该列表，
-    /// 通过物理网卡直接查询，不再读取系统 DNS 配置。建议与服务端配置完全
-    /// 相同的列表，使两端解析结果一致。未配置时沿用当前行为（系统 DNS）。
+    /// 仅影响客户端自身的本地解析：域名形式的 `server.address` 引导解析、
+    /// `capture.filter` 主机名、`dns.mode = "client"` / `direct_resolve = "local"`
+    /// 时 `route.exclude_domains` 的直连解析。未配置时使用系统 DNS。
+    ///
+    /// 该列表只要求客户端可达，不需要也不建议与 `loach-server` 的
+    /// `[dns] upstream` 相同；需要使用服务端解析器时请设置
+    /// `direct_resolve = "server"`（解析经隧道转发，不要求客户端直连该 DNS）。
     #[serde(
         default,
         deserialize_with = "loach_common::dns::deserialize_upstream_list"
     )]
-    pub upstream: Option<Vec<String>>,
+    pub local_upstream: Option<Vec<String>>,
+    /// `route.exclude_domains` 命中域名的 DNS 解析来源，默认 `local`。
+    ///
+    /// `server` 仅 `mode = "server"` 时生效：DNS 查询经隧道交给服务端，
+    /// 由服务端 `[dns] upstream` 解析后返回，客户端仍从物理网卡直连目标。
+    #[serde(default)]
+    pub direct_resolve: DirectResolve,
 }
 
 impl Default for DnsConfig {
@@ -123,15 +150,16 @@ impl Default for DnsConfig {
             cache: default_dns_cache(),
             cache_file: None,
             manage_resolver: default_manage_resolver(),
-            upstream: None,
+            local_upstream: None,
+            direct_resolve: DirectResolve::default(),
         }
     }
 }
 
 impl DnsConfig {
-    /// 解析显式配置的上游 DNS 地址列表；未配置时返回 `None`。
-    pub fn upstream_addrs(&self) -> Result<Option<Vec<SocketAddr>>> {
-        match &self.upstream {
+    /// 解析显式配置的本地上游 DNS 地址列表；未配置时返回 `None`。
+    pub fn local_upstream_addrs(&self) -> Result<Option<Vec<SocketAddr>>> {
+        match &self.local_upstream {
             Some(values) => Ok(Some(loach_common::dns::parse_upstreams(values)?)),
             None => Ok(None),
         }
@@ -332,8 +360,8 @@ impl ClientConfig {
                 bail!("dns.cache_file must not be empty");
             }
         }
-        if let Some(upstream) = &self.dns.upstream {
-            loach_common::dns::parse_upstreams(upstream).context("invalid dns.upstream")?;
+        if let Some(upstream) = &self.dns.local_upstream {
+            loach_common::dns::parse_upstreams(upstream).context("invalid dns.local_upstream")?;
         }
         if self.mux.connections == 0 || self.mux.connections > MAX_MUX_CONNECTIONS {
             bail!(
@@ -514,24 +542,24 @@ filter_aaaa = false
     }
 
     #[test]
-    fn parses_dns_upstream_forms() {
+    fn parses_dns_local_upstream_forms() {
         let text = SAMPLE.replace(
             "filter_aaaa = false",
-            "filter_aaaa = false\nupstream = \"223.5.5.5\"",
+            "filter_aaaa = false\nlocal_upstream = \"223.5.5.5\"",
         );
         let config = ClientConfig::parse(&text).unwrap();
         assert_eq!(
-            config.dns.upstream_addrs().unwrap(),
+            config.dns.local_upstream_addrs().unwrap(),
             Some(vec![SocketAddr::from(([223, 5, 5, 5], 53))])
         );
 
         let text = SAMPLE.replace(
             "filter_aaaa = false",
-            "filter_aaaa = false\nupstream = [\"223.5.5.5:5353\", \"8.8.8.8\"]",
+            "filter_aaaa = false\nlocal_upstream = [\"223.5.5.5:5353\", \"8.8.8.8\"]",
         );
         let config = ClientConfig::parse(&text).unwrap();
         assert_eq!(
-            config.dns.upstream_addrs().unwrap(),
+            config.dns.local_upstream_addrs().unwrap(),
             Some(vec![
                 SocketAddr::from(([223, 5, 5, 5], 5353)),
                 SocketAddr::from(([8, 8, 8, 8], 53)),
@@ -540,11 +568,11 @@ filter_aaaa = false
     }
 
     #[test]
-    fn rejects_invalid_dns_upstream() {
+    fn rejects_invalid_dns_local_upstream() {
         for value in [
-            "upstream = []",
-            "upstream = \"not-an-ip\"",
-            "upstream = [\"bad\"]",
+            "local_upstream = []",
+            "local_upstream = \"not-an-ip\"",
+            "local_upstream = [\"bad\"]",
         ] {
             let text = SAMPLE.replace(
                 "filter_aaaa = false",
@@ -552,10 +580,48 @@ filter_aaaa = false
             );
             let error = ClientConfig::parse(&text).unwrap_err();
             assert!(
-                error.to_string().contains("dns.upstream"),
-                "`{value}` should mention dns.upstream, got: {error:#}"
+                format!("{error:#}").contains("dns.local_upstream"),
+                "`{value}` should mention dns.local_upstream, got: {error:#}"
             );
         }
+    }
+
+    #[test]
+    fn parses_dns_direct_resolve() {
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\ndirect_resolve = \"server\"",
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(config.dns.direct_resolve, DirectResolve::Server);
+
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\ndirect_resolve = \"local\"",
+        );
+        let config = ClientConfig::parse(&text).unwrap();
+        assert_eq!(config.dns.direct_resolve, DirectResolve::Local);
+    }
+
+    #[test]
+    fn rejects_invalid_dns_direct_resolve() {
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\ndirect_resolve = \"upstream\"",
+        );
+        assert!(ClientConfig::parse(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_legacy_dns_upstream_key() {
+        let text = SAMPLE.replace(
+            "filter_aaaa = false",
+            "filter_aaaa = false\nupstream = \"223.5.5.5\"",
+        );
+        assert!(
+            ClientConfig::parse(&text).is_err(),
+            "旧配置应改为 local_upstream / direct_resolve"
+        );
     }
 
     #[test]
